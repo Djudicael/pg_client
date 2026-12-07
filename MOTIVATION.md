@@ -22,7 +22,7 @@ Many WASI initiatives exist, but most do not contribute enough practical value b
 
 ### The Hardest Problem: Database Connectivity
 
-Classical applications rely heavily on OS-level libraries — filesystem, networking, system clocks — most of which are not available under WASI Preview 2. And even when WASI provides equivalents, the library ecosystem hasn't caught up: most Rust crates assume `std::net::TcpStream` or link against OpenSSL, neither of which compile to `wasm32-wasip2`.
+Classical applications rely heavily on OS-level libraries — filesystem, networking, system clocks — most of which are not available under WASI Preview 2. And even when WASI provides equivalents, the library ecosystem hasn't caught up: most Rust crates assume `std::net::TcpStream` or link against OpenSSL, neither of which compile to `wasm32-wasip2` or `wasm32-wasip3`.
 
 This hit hardest with database connectivity. When this project began, I did not find a PostgreSQL client that matched its WASI target and runtime constraints. Established libraries such as `sqlx`, `tokio-postgres`, and `diesel` bring runtime and networking assumptions that did not fit that environment without substantial adaptation.
 
@@ -32,15 +32,15 @@ Eventually, I accepted that adapting an existing project was not practical. Star
 
 ### Building the Foundation
 
-So I wrote `wasi-pg-client` — a pure-Rust, WASI-compatible PostgreSQL driver implementing the wire protocol directly. Every component was chosen for WASI compatibility:
+So I wrote `wasi-pg-client` — a WASI-first PostgreSQL driver implementing the wire protocol directly. Every component was chosen for WASI compatibility and modern TLS security:
 
-- **Pure-Rust cryptography** — no OpenSSL, no system libraries, just `sha2`, `rustls`, and the RustCrypto ecosystem
-- **WASI-native async I/O** — native WASI 0.3 async sockets and streams through `wasip3`, compiled with Rust's stable `wasm32-wasip2` target
+- **Post-quantum, OpenSSL-free cryptography** — `rustls` with `aws-lc-rs` by default (preferring hybrid post-quantum `X25519MLKEM768` with WASI SDK 34 support) plus an opt-in 100% pure-Rust `tls-pure` (`rustls-pure`) provider for zero-C-toolchain WASI builds, alongside `sha2` for channel binding
+- **WASI-native async I/O** — native WASI 0.3 async sockets and streams through `wasip3`, targeting both `wasm32-wasip3` and `wasm32-wasip2`
 - **Zero filesystem access** — TLS roots are embedded via `webpki-roots`, no cert files to read
 - **One published crate** — protocol, type, pool, and transport layers are internal modules
-- **Multi-target** — compiles to `wasm32-wasip2` and native, using WASI 0.3 imports on WASI and checking the Tier-3 `wasm32-wasip3` compiler target experimentally
+- **Multi-target** — compiles to `wasm32-wasip3`, `wasm32-wasip2`, and native targets using WASI 0.3 imports on WASI
 
-It may not be the most feature-complete Postgres driver in the world, but it implements a broad client surface: parameterized queries, prepared statements with LRU caching, streaming results, transactions with savepoints, COPY protocol, LISTEN/NOTIFY, connection pooling, automatic reconnection with session state rebuild, and TLS with SCRAM authentication. Production suitability still depends on the runtime, deployment policy, and application-specific integration testing.
+It may not be the most feature-complete Postgres driver in the world, but it implements a broad client surface: parameterized queries, prepared statements with LRU caching, streaming results, transactions with savepoints, COPY protocol, LISTEN/NOTIFY, connection pooling, automatic reconnection with session state rebuild, and post-quantum TLS with SCRAM authentication. Production suitability still depends on the runtime, deployment policy, and application-specific integration testing.
 
 A note on connection pooling: the library ships a built-in pool behind the `pool` feature flag, but the supported WASI execution path has no background-task spawning API. A [PgBouncer](https://www.pgbouncer.org/) sidecar can therefore be a better production fit today: it sits outside the sandbox and manages connections across component instances. The in-process pool remains useful for native builds, cooperative async use, testing, and future runtime capabilities without making assumptions about when multithreaded component execution will be available.
 

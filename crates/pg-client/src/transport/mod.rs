@@ -64,7 +64,7 @@ pub enum ClientTransport {
     /// Tokio async TCP transport for native production builds.
     #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
     Tokio(TokioTcpTransport),
-    /// Native WASI 0.3 async TCP transport (also built with `wasm32-wasip2`).
+    /// Native WASI 0.3 async TCP transport (supported on `wasm32-wasip2` and `wasm32-wasip3`).
     #[cfg(target_arch = "wasm32")]
     Wasi(WasiTcpTransport),
     /// Mock transport for unit tests.
@@ -90,7 +90,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 
@@ -111,7 +111,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 
@@ -132,7 +132,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 
@@ -153,7 +153,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 
@@ -174,7 +174,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 
@@ -195,7 +195,7 @@ impl AsyncTransport for ClientTransport {
                 target_arch = "wasm32",
                 test
             )))]
-            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2"),
+            _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
         }
     }
 }

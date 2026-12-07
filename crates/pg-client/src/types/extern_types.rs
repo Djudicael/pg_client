@@ -123,33 +123,47 @@ pub mod serde_json_impl {
     }
 }
 
-#[cfg(feature = "chrono")]
-mod chrono_impl {
-    use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+#[cfg(feature = "jiff")]
+mod jiff_impl {
+    use jiff::{
+        civil::{Date, DateTime, Time},
+        tz::Offset,
+        Span, Timestamp,
+    };
 
     use crate::types::{Error, Format, FromSql, IsNull, Result, ToSql, Type};
 
-    fn pg_epoch() -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2000, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
+    /// Microseconds between the Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
+    const PG_EPOCH_USECS: i64 = 946_684_800 * 1_000_000;
+
+    const fn pg_epoch_date() -> Date {
+        Date::constant(2000, 1, 1)
     }
 
-    impl ToSql for DateTime<Utc> {
+    fn timestamp_to_pg_usecs(ts: Timestamp) -> Result<i64> {
+        ts.as_microsecond()
+            .checked_sub(PG_EPOCH_USECS)
+            .ok_or_else(|| Error::Conversion("timestamp out of range".into()))
+    }
+
+    fn timestamp_from_pg_usecs(usec: i64) -> Result<Timestamp> {
+        let unix_usec = usec
+            .checked_add(PG_EPOCH_USECS)
+            .ok_or_else(|| Error::Conversion("timestamp out of range".into()))?;
+        Timestamp::from_microsecond(unix_usec)
+            .map_err(|e| Error::Conversion(format!("timestamp out of range: {e}")))
+    }
+
+    impl ToSql for Timestamp {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.to_rfc3339();
+                    let s = self.to_string();
                     out.extend_from_slice(s.as_bytes());
                     Ok(IsNull::No)
                 }
                 Format::Binary => {
-                    let usec = self
-                        .naive_utc()
-                        .signed_duration_since(pg_epoch())
-                        .num_microseconds()
-                        .ok_or_else(|| Error::Conversion("DateTime too large".into()))?;
+                    let usec = timestamp_to_pg_usecs(*self)?;
                     out.extend_from_slice(&usec.to_be_bytes());
                     Ok(IsNull::No)
                 }
@@ -161,27 +175,69 @@ mod chrono_impl {
         }
     }
 
-    impl FromSql for DateTime<Utc> {
+    impl FromSql for Timestamp {
+        fn from_sql(_ty: &Type, raw: Option<&[u8]>, format: Format) -> Result<Self> {
+            let bytes =
+                raw.ok_or_else(|| Error::Conversion("unexpected NULL for Timestamp".into()))?;
+            match format {
+                Format::Text => {
+                    let s = std::str::from_utf8(bytes).map_err(Error::Utf8Error)?;
+                    s.parse::<Timestamp>()
+                        .or_else(|_| {
+                            s.parse::<DateTime>()
+                                .and_then(|dt| Offset::UTC.to_timestamp(dt))
+                        })
+                        .map_err(|e| Error::ParseDateTimeError(format!("Timestamp parse: {e}")))
+                }
+                Format::Binary => {
+                    if bytes.len() != 8 {
+                        return Err(Error::Conversion(format!(
+                            "invalid timestamp binary length: expected 8, got {}",
+                            bytes.len()
+                        )));
+                    }
+                    let usec = i64::from_be_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]);
+                    timestamp_from_pg_usecs(usec)
+                }
+            }
+        }
+    }
+
+    impl ToSql for DateTime {
+        fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
+            match format {
+                Format::Text => {
+                    let s = self.to_string();
+                    out.extend_from_slice(s.as_bytes());
+                    Ok(IsNull::No)
+                }
+                Format::Binary => {
+                    let ts = Offset::UTC
+                        .to_timestamp(*self)
+                        .map_err(|e| Error::Conversion(format!("DateTime out of range: {e}")))?;
+                    let usec = timestamp_to_pg_usecs(ts)?;
+                    out.extend_from_slice(&usec.to_be_bytes());
+                    Ok(IsNull::No)
+                }
+            }
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::TIMESTAMP
+        }
+    }
+
+    impl FromSql for DateTime {
         fn from_sql(_ty: &Type, raw: Option<&[u8]>, format: Format) -> Result<Self> {
             let bytes =
                 raw.ok_or_else(|| Error::Conversion("unexpected NULL for DateTime".into()))?;
             match format {
                 Format::Text => {
                     let s = std::str::from_utf8(bytes).map_err(Error::Utf8Error)?;
-                    DateTime::parse_from_rfc3339(s)
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .or_else(|_| {
-                            DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z")
-                                .map(|dt| dt.with_timezone(&Utc))
-                        })
-                        .or_else(|_| {
-                            NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-                                .map(|dt| dt.and_utc())
-                        })
-                        .or_else(|_| {
-                            DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z")
-                                .map(|dt| dt.with_timezone(&Utc))
-                        })
+                    s.parse::<DateTime>()
                         .map_err(|e| Error::ParseDateTimeError(format!("DateTime parse: {e}")))
                 }
                 Format::Binary => {
@@ -195,10 +251,115 @@ mod chrono_impl {
                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
                         bytes[7],
                     ]);
-                    pg_epoch()
-                        .checked_add_signed(Duration::microseconds(usec))
-                        .map(|naive| Utc.from_utc_datetime(&naive))
-                        .ok_or_else(|| Error::Conversion("timestamp out of range".into()))
+                    let ts = timestamp_from_pg_usecs(usec)?;
+                    Ok(Offset::UTC.to_datetime(ts))
+                }
+            }
+        }
+    }
+
+    impl ToSql for Date {
+        fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
+            match format {
+                Format::Text => {
+                    let s = self.to_string();
+                    out.extend_from_slice(s.as_bytes());
+                    Ok(IsNull::No)
+                }
+                Format::Binary => {
+                    let days = self
+                        .since(pg_epoch_date())
+                        .map_err(|e| Error::Conversion(format!("Date out of range: {e}")))?
+                        .get_days();
+                    out.extend_from_slice(&days.to_be_bytes());
+                    Ok(IsNull::No)
+                }
+            }
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::DATE
+        }
+    }
+
+    impl FromSql for Date {
+        fn from_sql(_ty: &Type, raw: Option<&[u8]>, format: Format) -> Result<Self> {
+            let bytes = raw.ok_or_else(|| Error::Conversion("unexpected NULL for Date".into()))?;
+            match format {
+                Format::Text => {
+                    let s = std::str::from_utf8(bytes).map_err(Error::Utf8Error)?;
+                    s.parse::<Date>()
+                        .map_err(|e| Error::ParseDateTimeError(format!("Date parse: {e}")))
+                }
+                Format::Binary => {
+                    if bytes.len() != 4 {
+                        return Err(Error::Conversion(format!(
+                            "invalid date binary length: expected 4, got {}",
+                            bytes.len()
+                        )));
+                    }
+                    let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let span = Span::new()
+                        .try_days(days)
+                        .map_err(|e| Error::Conversion(format!("date out of range: {e}")))?;
+                    pg_epoch_date()
+                        .checked_add(span)
+                        .map_err(|e| Error::Conversion(format!("date out of range: {e}")))
+                }
+            }
+        }
+    }
+
+    impl ToSql for Time {
+        fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
+            match format {
+                Format::Text => {
+                    let s = self.to_string();
+                    out.extend_from_slice(s.as_bytes());
+                    Ok(IsNull::No)
+                }
+                Format::Binary => {
+                    let usec = i64::from(self.hour()) * 3_600_000_000
+                        + i64::from(self.minute()) * 60_000_000
+                        + i64::from(self.second()) * 1_000_000
+                        + i64::from(self.subsec_nanosecond() / 1_000);
+                    out.extend_from_slice(&usec.to_be_bytes());
+                    Ok(IsNull::No)
+                }
+            }
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::TIME
+        }
+    }
+
+    impl FromSql for Time {
+        fn from_sql(_ty: &Type, raw: Option<&[u8]>, format: Format) -> Result<Self> {
+            let bytes = raw.ok_or_else(|| Error::Conversion("unexpected NULL for Time".into()))?;
+            match format {
+                Format::Text => {
+                    let s = std::str::from_utf8(bytes).map_err(Error::Utf8Error)?;
+                    s.parse::<Time>()
+                        .map_err(|e| Error::ParseDateTimeError(format!("Time parse: {e}")))
+                }
+                Format::Binary => {
+                    if bytes.len() != 8 {
+                        return Err(Error::Conversion(format!(
+                            "invalid time binary length: expected 8, got {}",
+                            bytes.len()
+                        )));
+                    }
+                    let usec = i64::from_be_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]);
+                    let span = Span::new()
+                        .try_microseconds(usec)
+                        .map_err(|e| Error::Conversion(format!("time out of range: {e}")))?;
+                    Time::midnight()
+                        .checked_add(span)
+                        .map_err(|e| Error::Conversion(format!("time out of range: {e}")))
                 }
             }
         }

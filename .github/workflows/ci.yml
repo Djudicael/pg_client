@@ -27,7 +27,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - run: rustup target add wasm32-wasip2
+      - run: rustup target add wasm32-wasip2 wasm32-wasip3
+
+      - name: Setup WASI SDK 34 (for aws-lc-rs on WASI)
+        id: wasi-sdk
+        uses: bytecodealliance/setup-wasi-sdk-action@v1
+        with:
+          version: "34"
+          add-to-path: false
 
       - uses: Swatinem/rust-cache@v2
 
@@ -46,19 +53,35 @@ jobs:
       - name: cargo test (lib, all features)
         run: cargo test -p wasi-pg-client --lib --all-features
 
+      - name: cargo test (lib, pure-Rust TLS)
+        run: cargo test -p wasi-pg-client --lib --no-default-features --features tls-pure,scram,tracing
+
+      - name: cargo test (doc, all features)
+        run: cargo test -p wasi-pg-client --doc --all-features
+
       - name: cargo test (E2E harnesses — compile only)
         run: |
           cargo test -p wasi-pg-client --features tokio-transport,tls --test e2e_tls --no-run
           cargo test -p wasi-pg-client --features pool,tokio-transport --test e2e_pool --no-run
 
-      - name: cargo build (wasm32-wasip2)
+      - name: cargo build (wasm32-wasip2, default aws-lc-rs)
+        env:
+          CC_wasm32_wasip2: ${{ steps.wasi-sdk.outputs.clang-path }}
+          CFLAGS_wasm32_wasip2: --sysroot=${{ steps.wasi-sdk.outputs.sysroot-path }}
+          AWS_LC_SYS_EXTERNAL_BINDGEN: "0"
         run: cargo build --workspace --target wasm32-wasip2
 
-      - name: cargo check (experimental wasm32-wasip3)
+      - name: cargo build (wasm32-wasip3, default aws-lc-rs)
+        env:
+          CC_wasm32_wasip3: ${{ steps.wasi-sdk.outputs.clang-path }}
+          CFLAGS_wasm32_wasip3: --sysroot=${{ steps.wasi-sdk.outputs.sysroot-path }}
+          AWS_LC_SYS_EXTERNAL_BINDGEN: "0"
+        run: cargo build --workspace --target wasm32-wasip3
+
+      - name: cargo build (WASI pure-Rust tls-pure)
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
-          cargo +nightly check -Z build-std=std,panic_abort \
-            -p wasi-pg-client --target wasm32-wasip3
+          cargo build -p wasi-pg-client --no-default-features --features tls-pure,scram,tracing --target wasm32-wasip2
+          cargo build -p wasi-pg-client --no-default-features --features tls-pure,scram,tracing --target wasm32-wasip3
 
   deny:
     name: cargo deny

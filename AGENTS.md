@@ -12,7 +12,7 @@ This file applies to every coding agent working in this repository, regardless o
 
 - Read and follow `.agents/skills/update-rust-dependencies/SKILL.md` before auditing or changing dependencies.
 - Preserve the workspace MSRV declared by `workspace.package.rust-version` unless the user explicitly approves changing it.
-- Treat WASI Preview 2 (`wasm32-wasip2`) compatibility as a release requirement.
+- Treat both WASI Preview 2 (`wasm32-wasip2`) and WASI Preview 3 (`wasm32-wasip3`) compatibility as release requirements.
 - Prefer workspace-managed dependency declarations when a dependency is shared by multiple members.
 - Update `Cargo.lock` with the manifests and never edit the lockfile manually.
 - Separate routine compatible upgrades from breaking major-version or backend replacements; explain migrations and compatibility tradeoffs.
@@ -26,4 +26,4 @@ This file applies to every coding agent working in this repository, regardless o
 
 ## Required validation
 
-Run the checks selected by the dependency-update skill in WSL. At minimum, validate formatting, workspace compilation, library tests with all features, the WASI target, and dependency policy. Report commands that could not run and why.
+Run the checks selected by the dependency-update skill in WSL. At minimum, validate formatting, workspace compilation, library tests with all features, the WASI targets (`wasm32-wasip2` and `wasm32-wasip3`), and dependency policy. Report commands that could not run and why.

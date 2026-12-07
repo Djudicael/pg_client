@@ -225,7 +225,7 @@ async fn build_cancel_transport(
     _timeout: Option<Duration>,
 ) -> Result<crate::transport::ClientTransport> {
     Err(PgError::Unsupported(
-        "no transport available for cancellation. Enable the 'tokio-transport' feature (recommended) or 'test-native' feature, or compile for wasm32-wasip2".into(),
+        "no transport available for cancellation. Enable the 'tokio-transport' feature (recommended) or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3".into(),
     ))
 }
 

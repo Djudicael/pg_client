@@ -1,20 +1,22 @@
 [graph]
 targets = [
     { triple = "wasm32-wasip2" },
+    { triple = "wasm32-wasip3" },
     { triple = "x86_64-unknown-linux-gnu" },
 ]
 all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is pulled transitively by dev-dependency testcontainers 0.28.0 (latest release); no upstream replacement yet" },
+]
 
 [licenses]
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",
     "ISC",

@@ -1,4 +1,4 @@
-//! Minimal WASI 0.3 smoke test built with Rust's `wasm32-wasip2` target.
+//! Minimal WASI 0.3 smoke test built for `wasm32-wasip2` or `wasm32-wasip3`.
 //!
 //! This checks randomness, the native P3 monotonic clock, and a P3 TCP
 //! round-trip. It is intentionally lower-level than `wasi-pg-client`.

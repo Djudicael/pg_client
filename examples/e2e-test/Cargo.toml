@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 wasi-pg-client = { path = "../../crates/pg-client" }
-tracing-subscriber = { version = "0.3", optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 wasip3 = { workspace = true }

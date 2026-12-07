@@ -48,7 +48,9 @@ pub struct TlsConfig {
     pub accept_invalid_certs: bool,
 
     /// Custom `rustls::crypto::CryptoProvider`.
-    /// If None, uses the default provider for the target platform.
+    /// If None, uses the compiled-in default provider (`aws-lc-rs` with
+    /// `tls-aws-lc-rs`, or `rustls-pure` with `tls-pure`), falling back to
+    /// the process-wide `rustls` default provider.
     #[cfg(feature = "tls")]
     pub crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 }
@@ -99,6 +101,13 @@ impl TlsConfig {
     /// **WARNING**: Only for development! Never use in production.
     pub fn accept_invalid_certs(mut self, accept: bool) -> Self {
         self.accept_invalid_certs = accept;
+        self
+    }
+
+    /// Set a custom `rustls::crypto::CryptoProvider`.
+    #[cfg(feature = "tls")]
+    pub fn crypto_provider(mut self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        self.crypto_provider = Some(provider);
         self
     }
 }
@@ -200,22 +209,21 @@ fn build_rustls_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, 
     use rustls::client::ClientConfig as RustlsClientConfig;
 
     // 1. Select CryptoProvider
-    let crypto_provider = config
-        .crypto_provider
-        .clone()
-        .unwrap_or_else(default_crypto_provider);
+    let crypto_provider = match config.crypto_provider.clone() {
+        Some(provider) => provider,
+        None => default_crypto_provider()?,
+    };
 
-    // 2. Build ClientConfig
-    let config_builder = RustlsClientConfig::builder_with_provider(crypto_provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| {
-            TransportError::TlsHandshake(format!("unsupported protocol versions: {}", e))
-        })?;
+    // 2. Build ClientConfig with protocol versions supported by the provider
+    let config_builder = build_protocol_versions(
+        RustlsClientConfig::builder_with_provider(crypto_provider.clone()),
+        &crypto_provider,
+    )?;
 
     let client_config = match verification_policy(config) {
         TlsVerificationPolicy::InsecureNoVerify => config_builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_custom_certificate_verifier(Arc::new(NoVerifier::new(&crypto_provider)))
             .with_no_client_auth(),
         TlsVerificationPolicy::VerifyCaOnly => {
             let root_store = build_root_store(config)?;
@@ -255,8 +263,56 @@ fn build_rustls_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, 
 }
 
 #[cfg(feature = "tls")]
-fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+fn build_protocol_versions(
+    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVersions>,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, TransportError> {
+    #[cfg(feature = "tls-aws-lc-rs")]
+    {
+        let supports_tls12 = provider
+            .cipher_suites
+            .iter()
+            .any(|cs| cs.version() == &rustls::version::TLS12);
+        if supports_tls12 {
+            return builder
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .map_err(|e| {
+                    TransportError::TlsHandshake(format!("unsupported protocol versions: {}", e))
+                });
+        }
+    }
+
+    #[cfg(not(feature = "tls-aws-lc-rs"))]
+    let _ = provider;
+
+    builder
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| TransportError::TlsHandshake(format!("unsupported protocol versions: {}", e)))
+}
+
+#[cfg(feature = "tls")]
+fn default_crypto_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TransportError> {
+    #[cfg(feature = "tls-aws-lc-rs")]
+    {
+        Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    }
+
+    #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-pure"))]
+    {
+        Ok(Arc::new(rustls_pure::provider()))
+    }
+
+    #[cfg(all(not(feature = "tls-aws-lc-rs"), not(feature = "tls-pure")))]
+    {
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .ok_or_else(|| {
+                TransportError::InvalidConfig(
+                    "no TLS crypto provider configured: enable the 'tls-aws-lc-rs' or                      'tls-pure' feature, install a process-wide rustls default provider,                      or set TlsConfig::crypto_provider"
+                        .into(),
+                )
+            })
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -419,7 +475,20 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerifier {
 
 #[cfg(feature = "tls")]
 #[derive(Debug)]
-struct NoVerifier;
+struct NoVerifier {
+    supported_schemes: Vec<rustls::SignatureScheme>,
+}
+
+#[cfg(feature = "tls")]
+impl NoVerifier {
+    fn new(provider: &rustls::crypto::CryptoProvider) -> Self {
+        Self {
+            supported_schemes: provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        }
+    }
+}
 
 #[cfg(feature = "tls")]
 impl rustls::client::danger::ServerCertVerifier for NoVerifier {
@@ -453,16 +522,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-        ]
+        self.supported_schemes.clone()
     }
 }
 
@@ -988,6 +1048,40 @@ mod tests {
             verification_policy(&base.accept_invalid_certs(true)),
             TlsVerificationPolicy::InsecureNoVerify
         );
+    }
+
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-pure"))]
+    #[test]
+    fn test_default_provider_prefers_post_quantum_kx() {
+        let provider = default_crypto_provider().expect("default provider should be available");
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(build_rustls_config(&TlsConfig::default()).is_ok());
+    }
+
+    #[cfg(feature = "tls-pure")]
+    #[test]
+    fn test_tls_pure_provider_builds_tls13_config() {
+        let provider = Arc::new(rustls_pure::provider());
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let config = TlsConfig::default().crypto_provider(provider);
+        assert!(build_rustls_config(&config).is_ok());
+    }
+
+    #[cfg(all(
+        feature = "tls",
+        not(feature = "tls-aws-lc-rs"),
+        not(feature = "tls-pure")
+    ))]
+    #[test]
+    fn test_missing_crypto_provider_returns_invalid_config() {
+        let err = default_crypto_provider().unwrap_err();
+        assert!(matches!(err, TransportError::InvalidConfig(_)));
     }
 
     #[test]

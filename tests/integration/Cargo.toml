@@ -10,6 +10,8 @@ publish = false
 wasi-pg-client = { path = "../../crates/pg-client", features = ["pool"] }
 bytes = { workspace = true }
 fallible-iterator = { workspace = true }
+tokio = { workspace = true, features = ["time"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
@@ -18,12 +20,3 @@ pretty_assertions = { workspace = true }
 default = []
 tokio-transport = ["wasi-pg-client/tokio-transport", "dep:tokio"]
 tracing = ["wasi-pg-client/tracing", "dep:tracing-subscriber"]
-
-[dependencies.tokio]
-version = "1"
-features = ["rt", "macros", "time"]
-optional = true
-
-[dependencies.tracing-subscriber]
-version = "0.3"
-optional = true
