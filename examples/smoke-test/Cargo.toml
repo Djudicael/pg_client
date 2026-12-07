@@ -6,10 +6,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
-getrandom = { workspace = true }
-
 [target.'cfg(target_os = "wasi")'.dependencies]
+getrandom = { workspace = true }
 wasip3 = { workspace = true }
 
 [lib]

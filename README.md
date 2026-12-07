@@ -1,6 +1,6 @@
 # wasi-pg-client
 
-A PostgreSQL client library written in Rust, using native WASI 0.3 interfaces on Rust's stable `wasm32-wasip2` target.
+A PostgreSQL client library written in Rust with native WASI 0.3 async transport support on Rust's stable `wasm32-wasip2` and `wasm32-wasip3` targets, plus post-quantum TLS via `rustls`.
 
 ## Features
 
@@ -12,7 +12,7 @@ A PostgreSQL client library written in Rust, using native WASI 0.3 interfaces on
 - ✅ Transactions with RAII guards and savepoints
 - ✅ COPY protocol for bulk import/export (CSV + binary)
 - ✅ LISTEN/NOTIFY for pub/sub with timeout support
-- ✅ TLS via rustls (pure Rust, WASI-compatible)
+- ✅ Post-quantum TLS via `rustls` (`aws-lc-rs` by default with `X25519MLKEM768` + TLS 1.2/1.3, or opt-in pure-Rust `tls-pure` with zero C toolchain)
 - ✅ SCRAM-SHA-256 and SCRAM-SHA-256-PLUS channel binding support when TLS channel-binding data is available
 - ✅ MD5 authentication (legacy, opt-in)
 - ✅ Connection pooling behind `pool` feature flag
@@ -21,8 +21,8 @@ A PostgreSQL client library written in Rust, using native WASI 0.3 interfaces on
 - ✅ Query cancellation via `CancelToken` (with TLS support)
 - ✅ Runtime parameter setting (`set_param`) with reconnect re-application
 - ✅ Structured logging via `tracing`
-- ✅ Compiles to `wasm32-wasip2` and native targets
-- ✅ Native WASI 0.3 asynchronous sockets, DNS, streams, and clocks on the stable `wasm32-wasip2` compiler target
+- ✅ Compiles to `wasm32-wasip3`, `wasm32-wasip2`, and native targets
+- ✅ Native WASI 0.3 asynchronous sockets, DNS, streams, and clocks via `wasip3`
 
 ## Quick Start
 
@@ -33,8 +33,8 @@ Add to your `Cargo.toml`:
 crate-type = ["cdylib"]
 
 [dependencies]
-wasi-pg-client = "0.2"
-wasip3 = "0.8"
+wasi-pg-client = "0.3"
+wasip3 = "0.11"
 ```
 
 Write the component in `src/lib.rs`:
@@ -68,10 +68,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Build and run with wasmtime:
+Build and run with Wasmtime (on `wasm32-wasip3` with Rust 1.100+, or `wasm32-wasip2`):
 
 ```bash
-cargo build --target wasm32-wasip2
+# Pure-Rust WASI build (no C toolchain required; TLS 1.3 + X25519MLKEM768, ECDSA/Ed25519 certs)
+cargo build --target wasm32-wasip3 \
+  --no-default-features --features tls-pure,scram,tracing
+wasmtime run \
+  -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y \
+  -S inherit-env=y \
+  target/wasm32-wasip3/debug/your_app.wasm
+
+# Or with the default aws-lc-rs TLS provider (requires WASI SDK 34):
+CC_wasm32_wasip3=/path/to/wasi-sdk-34/bin/clang \
+CFLAGS_wasm32_wasip3=--sysroot=/path/to/wasi-sdk-34/share/wasi-sysroot \
+AWS_LC_SYS_EXTERNAL_BINDGEN=0 \
+cargo build --target wasm32-wasip3
+```
+
+For `wasm32-wasip2` components (which import P2 from `std` and P3 from `wasi-pg-client`), enable component-model async and P3 in Wasmtime:
+
+```bash
 wasmtime run -W component-model-async=y -S p3=y \
   -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y \
   -S inherit-env=y \
@@ -80,28 +97,36 @@ wasmtime run -W component-model-async=y -S p3=y \
 
 ## WASI target requirements
 
-- **Rust**: 1.91.1 or newer (the minimum supported Rust version)
-- **Target**: `wasm32-wasip2` (stable since Rust 1.78)
-- **Runtime**: Wasmtime 48.0.1 or a compatible P3 runtime, with component-model async, P3, DNS lookup, and TCP permissions enabled
-- **getrandom**: Version 0.4 or newer, which detects WASI Preview 2 automatically
+- **Rust**: MSRV `1.91.1` for native and `wasm32-wasip2`; **Rust `1.100.0` or newer** is required for the stable `wasm32-wasip3` target
+- **Targets**:
+  - `wasm32-wasip3` (stable Tier 2 since Rust 1.100.0; native WASI 0.3 `std` and async transport)
+  - `wasm32-wasip2` (stable since Rust 1.78; P2 `std` with WASI 0.3 transport imports via `wasip3`)
+- **Runtime**: Wasmtime 48.0.1 or a compatible WASI 0.3 runtime with DNS lookup and TCP permissions enabled (`-W component-model-async=y -S p3=y` is additionally needed for `wasm32-wasip2` components)
+- **WASI SDK (for default `tls-aws-lc-rs` on WASI)**: WASI SDK 34 (`CC_<target>`, `CFLAGS_<target>=--sysroot=...`, `AWS_LC_SYS_EXTERNAL_BINDGEN=0`). Not needed when using `tls-pure` or disabling TLS.
+- **getrandom**: Version 0.4 or newer, which supports both WASI Preview 2 and WASI Preview 3 automatically
 
 ### `Send` on WASI
 
-`Connection` is `Send` on `wasm32-wasip2`.
+`Connection` is `Send` on both `wasm32-wasip2` and `wasm32-wasip3`.
 
 ### WASI 0.3 interfaces
 
-The Rust target name and the interfaces imported by a component are separate choices. Following the `wasip3` crate's supported setup, the library uses Rust's stable `wasm32-wasip2` target (and its P2-based `std`) while its transport imports WASI 0.3 interfaces. No client feature flag is required.
+Both `wasm32-wasip2` and `wasm32-wasip3` use native asynchronous DNS, TCP stream, and monotonic-clock interfaces from `wasip3` (`0.11`, targeting WASI `0.3.2`). Reconnect, retry, and pool sleeps call `wasip3::clocks::monotonic_clock::wait_for` directly, and the client library does not depend on `wasip2` or `wstd`. No client feature flag is required to select WASI 0.3 I/O.
 
-```bash
-cargo build --target wasm32-wasip2
-```
+- On `wasm32-wasip3` (Rust 1.100+), Rust `std` and `wasi-pg-client` both target WASI 0.3 cleanly.
+- On `wasm32-wasip2`, the component has P2 imports from Rust `std` and P3 imports from `wasi-pg-client`, so its runtime must support both interface sets or provide adapters.
+- A P3 command is a `cdylib` component exporting the asynchronous `wasi:cli/run` interface; it must not call `block_on` from a synchronous binary entry point.
 
-The transport uses native asynchronous DNS, TCP stream, and monotonic-clock interfaces from `wasip3`; reconnect, retry, and pool sleeps consequently call `wasip3::clocks::monotonic_clock::wait_for` directly. The client library no longer depends on `wasip2` or `wstd`. A P3 command is a `cdylib` component that exports the asynchronous `wasi:cli/run` interface; it must not call `block_on` from a synchronous Rust binary entry point. The component still has P2 imports from Rust `std` and P3 imports from this client, so its runtime must support both interface sets or provide adapters.
+The runtime's P3 ABI must match the `wasip3` crate version. Wasmtime 48.0.1 is runtime-validated with the workspace's `wasip3` `0.11` (`wasi-0.3.2`) smoke component. This smoke validation is not a PostgreSQL integration test.
 
-The runtime's P3 ABI must match the `wasip3` crate version. Wasmtime 48.0.1 is runtime-validated with the workspace's `wasip3` 0.8 smoke component. Wasmtime 43 and 45 recognize P3 components but cannot link its current `wait-for` import. This smoke validation is not a PostgreSQL integration test.
+## TLS & Post-Quantum Cryptography
 
-Rust also has an experimental Tier-3 `wasm32-wasip3` target. The CI compile-checks it with nightly and `-Z build-std`, but that compiler target is not required for the supported stable-target path.
+Following the [Rust Foundation Post-Quantum Cryptography guidance](https://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/) and `rustls` 0.23.48+:
+
+- **`tls-aws-lc-rs` (default)**: Uses `rustls`'s `aws-lc-rs` crypto provider with `prefer-post-quantum`, prioritizing hybrid post-quantum key exchange (`X25519MLKEM768`) on TLS 1.3 while retaining TLS 1.2 fallback and full RSA/ECDSA/Ed25519 certificate support. Cross-compiling `aws-lc-rs` to `wasm32-wasip2` or `wasm32-wasip3` requires WASI SDK 34.
+- **`tls-pure` (opt-in)**: Uses `rustls-pure` (`0.15`) for a 100% pure-Rust, zero-C-toolchain build on WASI and native targets with `X25519MLKEM768` preferred first. **Tradeoffs**: TLS 1.3 only, ECDSA (P-256/P-384) and Ed25519 certificates only (no RSA), and currently unaudited.
+- **Custom provider (`tls` only)**: Enable `tls` without `tls-aws-lc-rs` or `tls-pure`, and supply any `rustls::crypto::CryptoProvider` via `TlsConfig::crypto_provider(...)` or `rustls::crypto::CryptoProvider::install_default()`.
+- `ring` is no longer used anywhere in the workspace.
 
 ## Usage Examples
 
@@ -221,14 +246,16 @@ match conn.execute_params("INSERT INTO users (email) VALUES ($1)", &[&"user@exam
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `tls` | ✅ | TLS support via rustls |
+| `tls` | ✅ | Core TLS support via `rustls` (requires `tls-aws-lc-rs`, `tls-pure`, or a custom `CryptoProvider`) |
+| `tls-aws-lc-rs` | ✅ | Default `aws-lc-rs` crypto provider with hybrid post-quantum key exchange (`X25519MLKEM768`) and TLS 1.2/1.3 |
+| `tls-pure` | ❌ | Pure-Rust `rustls-pure` crypto provider (`X25519MLKEM768`, zero C toolchain, TLS 1.3 + ECDSA/Ed25519 only, unaudited) |
 | `scram` | ✅ | SCRAM-SHA-256 authentication, including SCRAM-SHA-256-PLUS when channel binding is available |
 | `md5-auth` | ❌ | MD5 authentication (legacy) |
 | `pool` | ❌ | Connection pooling |
 | `tracing` | ✅ | Structured logging via tracing |
 | `uuid` | ❌ | UUID type support via uuid crate |
 | `serde-json` | ❌ | JSON type support via serde_json |
-| `chrono` | ❌ | chrono integration for date/time |
+| `jiff` | ❌ | `jiff` integration for date/time (`Timestamp`, `civil::DateTime`, `Date`, `Time`) |
 | `test-native` | ❌ | Native transport for testing |
 | `tokio-transport` | ❌ | Tokio async TCP transport for native builds |
 
@@ -243,14 +270,15 @@ The library is a single crate with two internal protocol layers:
 | `pool`     | Connection pooling (behind `pool` feature flag) | ✅ | ✅ |
 
 All modules live inside the `wasi-pg-client` package. Default features enable
-TLS, SCRAM, and tracing; enable pool and type-integration features explicitly
-when needed.
+TLS (`tls` + `tls-aws-lc-rs`), SCRAM, and tracing; enable `tls-pure`, `pool`,
+and type-integration features explicitly when needed.
 
 ## Security and deployment posture
 
 Current defaults are intentionally conservative:
 
 - TLS defaults to `sslmode=verify-full` when the `tls` feature is enabled.
+- TLS defaults to hybrid post-quantum key exchange (`X25519MLKEM768`) via `rustls` + `aws-lc-rs` (or `rustls-pure` with `tls-pure`).
 - Plaintext fallback requires an explicit insecure mode such as `sslmode=prefer` or `sslmode=disable`.
 - Cleartext-password and MD5 authentication over plaintext transports are rejected unless you explicitly opt in with insecure configuration.
 - `sslmode=require` is supported for PostgreSQL compatibility, but it intentionally skips certificate verification and should not be treated as a production-grade verification mode.
@@ -262,11 +290,12 @@ For production use, prefer:
 - `SslMode::VerifyFull`
 - normal hostname verification
 - default certificate validation
+- `tls-aws-lc-rs` (audited cryptography with full RSA/ECDSA/Ed25519 and TLS 1.2/1.3 compatibility)
 - SCRAM-based authentication instead of MD5
 
 ## API Stability
 
-This is v0.2 — the public API may change between minor versions (SemVer pre-1.0).
+This is v0.3 — the public API may change between minor versions (SemVer pre-1.0).
 
 - `#[non_exhaustive]` on all public enums and structs ensures adding new variants/fields isn't breaking
 - Internal `pub(crate)` items can change freely
@@ -280,24 +309,31 @@ cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 
-# WASI 0.3 interfaces on the stable wasm32-wasip2 compiler target
-cargo build -p wasi-pg-client --target wasm32-wasip2
-
-# Optional Tier-3 compiler-target check (nightly + rust-src required)
-cargo +nightly check -Z build-std=std,panic_abort \
-  -p wasi-pg-client --target wasm32-wasip3
-
-# Library tests
+# Library and doc tests
 cargo test -p wasi-pg-client --lib --all-features
+cargo test -p wasi-pg-client --lib --no-default-features --features tls-pure,scram,tracing
+cargo test -p wasi-pg-client --doc --all-features
+
+# Pure-Rust WASI builds (zero C toolchain)
+cargo build -p wasi-pg-client --no-default-features --features tls-pure,scram,tracing --target wasm32-wasip2
+cargo build -p wasi-pg-client --no-default-features --features tls-pure,scram,tracing --target wasm32-wasip3
+
+# Full workspace WASI builds with default aws-lc-rs TLS (requires WASI SDK 34)
+CC_wasm32_wasip2=/path/to/wasi-sdk-34/bin/clang \
+CFLAGS_wasm32_wasip2=--sysroot=/path/to/wasi-sdk-34/share/wasi-sysroot \
+AWS_LC_SYS_EXTERNAL_BINDGEN=0 \
+cargo build --workspace --target wasm32-wasip2
+
+CC_wasm32_wasip3=/path/to/wasi-sdk-34/bin/clang \
+CFLAGS_wasm32_wasip3=--sysroot=/path/to/wasi-sdk-34/share/wasi-sysroot \
+AWS_LC_SYS_EXTERNAL_BINDGEN=0 \
+cargo build --workspace --target wasm32-wasip3
 
 # E2E tests (requires podman or docker, with tokio-transport)
 cargo test -p wasi-pg-client \
   --features "pool,tokio-transport,tls" \
   --test e2e_tls --test e2e_pool \
   -- --ignored --test-threads=1
-
-# Build the workspace on the stable WASI target
-cargo build --workspace --target wasm32-wasip2
 ```
 
 ## Fuzzing
@@ -336,7 +372,7 @@ manual/pre-release hardening tool rather than a default CI step.
 - **No certificate-file loading** – the TLS configuration uses embedded roots from `webpki-roots`; this client does not load custom certificate files
 - **No process spawning** – cannot run `pg_dump` or external tools
 - **Notification timeout** – native tokio builds have a real timeout race; WASI currently keeps a best-effort fallback path
-- **Runtime DNS / sockets behavior depends on the host runtime** – the WASI transport now uses `wasi:sockets/ip-name-lookup`, so behavior follows the runtime's implementation rather than the host standard library
+- **Runtime DNS / sockets behavior depends on the host runtime** – the WASI transport uses `wasi:sockets/ip-name-lookup`, so behavior follows the runtime's implementation rather than the host standard library
 
 ## License
 

@@ -160,61 +160,105 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "chrono")]
-    fn test_datetime_text() {
-        use chrono::{DateTime, Utc};
+    #[cfg(feature = "jiff")]
+    fn test_jiff_timestamp_text() {
+        use jiff::Timestamp;
         let ty = Type::TIMESTAMPTZ;
-        let dt_str = "2024-01-15T10:30:00+00:00";
-        let dt = DateTime::<Utc>::from_sql(&ty, Some(dt_str.as_bytes()), Format::Text).unwrap();
-        assert_eq!(dt.to_rfc3339(), dt_str);
+        let ts_rfc3339 = "2024-01-15T10:30:00Z";
+        let ts = Timestamp::from_sql(&ty, Some(ts_rfc3339.as_bytes()), Format::Text).unwrap();
+        assert_eq!(ts.to_string(), ts_rfc3339);
+
+        // PostgreSQL space-separated TIMESTAMPTZ text format with short offset
+        let pg_str = "2024-01-15 10:30:00+00";
+        let ts_pg = Timestamp::from_sql(&ty, Some(pg_str.as_bytes()), Format::Text).unwrap();
+        assert_eq!(ts_pg, ts);
+
+        // PostgreSQL TIMESTAMP without offset (interpreted as UTC)
+        let bare_str = "2024-01-15 10:30:00";
+        let ts_bare =
+            Timestamp::from_sql(&Type::TIMESTAMP, Some(bare_str.as_bytes()), Format::Text).unwrap();
+        assert_eq!(ts_bare, ts);
     }
 
     #[test]
-    #[cfg(feature = "chrono")]
-    fn test_datetime_binary() {
-        use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+    #[cfg(feature = "jiff")]
+    fn test_jiff_timestamp_binary() {
+        use jiff::Timestamp;
         let ty = Type::TIMESTAMPTZ;
-
-        let pg_epoch = NaiveDate::from_ymd_opt(2000, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
-
-        let target = Utc.from_utc_datetime(
-            &NaiveDate::from_ymd_opt(2024, 1, 15)
-                .unwrap()
-                .and_hms_opt(10, 30, 0)
-                .unwrap(),
-        );
-        let usec = target
-            .naive_utc()
-            .signed_duration_since(pg_epoch)
-            .num_microseconds()
-            .unwrap();
+        let target: Timestamp = "2024-01-15T10:30:00Z".parse().unwrap();
+        let pg_epoch: Timestamp = "2000-01-01T00:00:00Z".parse().unwrap();
+        let usec = target.as_microsecond() - pg_epoch.as_microsecond();
 
         let bytes = usec.to_be_bytes();
-        let dt = DateTime::<Utc>::from_sql(&ty, Some(&bytes), Format::Binary).unwrap();
-        assert_eq!(dt, target);
+        let decoded = Timestamp::from_sql(&ty, Some(&bytes), Format::Binary).unwrap();
+        assert_eq!(decoded, target);
     }
 
     #[test]
-    #[cfg(feature = "chrono")]
-    fn test_datetime_binary_roundtrip() {
-        use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+    #[cfg(feature = "jiff")]
+    fn test_jiff_timestamp_binary_roundtrip() {
+        use jiff::Timestamp;
         let ty = Type::TIMESTAMPTZ;
-        let original = Utc.from_utc_datetime(
-            &NaiveDate::from_ymd_opt(2024, 6, 15)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
-        );
+        let original: Timestamp = "2024-06-15T12:00:00.123456Z".parse().unwrap();
 
         let mut buf = Vec::new();
         original.to_sql(&ty, &mut buf, Format::Binary).unwrap();
         assert_eq!(buf.len(), 8);
 
-        let decoded = DateTime::<Utc>::from_sql(&ty, Some(&buf), Format::Binary).unwrap();
+        let decoded = Timestamp::from_sql(&ty, Some(&buf), Format::Binary).unwrap();
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    #[cfg(feature = "jiff")]
+    fn test_jiff_civil_types_roundtrip() {
+        use jiff::civil::{Date, DateTime, Time};
+
+        let dt = DateTime::constant(2024, 6, 15, 12, 34, 56, 789_000_000);
+        let mut buf = Vec::new();
+        dt.to_sql(&Type::TIMESTAMP, &mut buf, Format::Binary)
+            .unwrap();
+        assert_eq!(buf.len(), 8);
+        assert_eq!(
+            DateTime::from_sql(&Type::TIMESTAMP, Some(&buf), Format::Binary).unwrap(),
+            dt
+        );
+        buf.clear();
+        dt.to_sql(&Type::TIMESTAMP, &mut buf, Format::Text).unwrap();
+        assert_eq!(
+            DateTime::from_sql(&Type::TIMESTAMP, Some(&buf), Format::Text).unwrap(),
+            dt
+        );
+
+        let date = Date::constant(2024, 6, 15);
+        buf.clear();
+        date.to_sql(&Type::DATE, &mut buf, Format::Binary).unwrap();
+        assert_eq!(buf.len(), 4);
+        assert_eq!(
+            Date::from_sql(&Type::DATE, Some(&buf), Format::Binary).unwrap(),
+            date
+        );
+        buf.clear();
+        date.to_sql(&Type::DATE, &mut buf, Format::Text).unwrap();
+        assert_eq!(
+            Date::from_sql(&Type::DATE, Some(&buf), Format::Text).unwrap(),
+            date
+        );
+
+        let time = Time::constant(12, 34, 56, 789_000_000);
+        buf.clear();
+        time.to_sql(&Type::TIME, &mut buf, Format::Binary).unwrap();
+        assert_eq!(buf.len(), 8);
+        assert_eq!(
+            Time::from_sql(&Type::TIME, Some(&buf), Format::Binary).unwrap(),
+            time
+        );
+        buf.clear();
+        time.to_sql(&Type::TIME, &mut buf, Format::Text).unwrap();
+        assert_eq!(
+            Time::from_sql(&Type::TIME, Some(&buf), Format::Text).unwrap(),
+            time
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! # wasi-pg-client
 //!
 //! A production-grade PostgreSQL client library using native WASI 0.3
-//! interfaces on Rust's stable `wasm32-wasip2` target.
+//! interfaces on Rust's stable `wasm32-wasip2` and `wasm32-wasip3` targets,
+//! with post-quantum TLS via `rustls`.
 //!
 //! ## Quick Start
 //!
@@ -35,7 +36,7 @@
 //! - **Savepoints** — nested transaction scopes
 //! - **COPY protocol** — bulk import/export with CSV and binary support
 //! - **LISTEN/NOTIFY** — asynchronous pub/sub with timeout support
-//! - **TLS** — via rustls (pure Rust, WASI-compatible)
+//! - **Post-quantum TLS** — via `rustls` (`aws-lc-rs` default with `X25519MLKEM768`, or opt-in pure-Rust `tls-pure`)
 //! - **SCRAM-SHA-256** and MD5 authentication
 //! - **Connection pooling** — via `wasi_pg_client::pool` module with `Mutex`-based thread safety
 //! - **Automatic reconnection** — with exponential backoff and session state rebuild
@@ -43,37 +44,48 @@
 //! - **Query cancellation** — out-of-band via `CancelToken` (with TLS support)
 //! - **Runtime parameter setting** — `set_param()` with automatic re-application on reconnect
 //! - **Structured logging** — via `tracing`
-//! - **Compiles to `wasm32-wasip2`** and native targets
-//! - **Native WASI 0.3 transport** on `wasm32-wasip2`, including async sockets and clocks
+//! - **Compiles to `wasm32-wasip3`, `wasm32-wasip2`**, and native targets
+//! - **Native WASI 0.3 transport** on WASI targets, including async sockets and clocks
 //!
 //! ## Feature Flags
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
-//! | `tls` | ✅ | TLS support via rustls |
+//! | `tls` | ✅ | Core TLS support via `rustls` (requires a crypto provider) |
+//! | `tls-aws-lc-rs` | ✅ | Default `aws-lc-rs` provider with `X25519MLKEM768` + TLS 1.2/1.3 |
+//! | `tls-pure` | ❌ | Pure-Rust `rustls-pure` provider (`X25519MLKEM768`, zero C toolchain, TLS 1.3 + ECDSA/Ed25519 only, unaudited) |
 //! | `scram` | ✅ | SCRAM-SHA-256 authentication |
 //! | `md5-auth` | ❌ | MD5 authentication (legacy) |
 //! | `pool` | ❌ | Connection pooling |
 //! | `tracing` | ✅ | Structured logging via tracing |
 //! | `uuid` | ❌ | UUID type support via uuid crate |
 //! | `serde-json` | ❌ | JSON type support via serde_json |
-//! | `chrono` | ❌ | chrono integration for date/time |
+//! | `jiff` | ❌ | `jiff` integration for date/time (`Timestamp`, `civil::DateTime`, `Date`, `Time`) |
 //! | `test-native` | ❌ | Native transport for testing |
 //! | `tokio-transport` | ❌ | Tokio async TCP transport for native builds |
 //!
 //! ## WASI Requirements
 //!
-//! The stable release target is `wasm32-wasip2`. P3 command applications must
-//! export their async entry point with `wasip3::cli::command::export!`. With
-//! Wasmtime 48.0.1 or a compatible runtime, use:
+//! Both `wasm32-wasip3` (stable since Rust 1.100.0) and `wasm32-wasip2` are
+//! supported. P3 command applications must export their async entry point with
+//! `wasip3::cli::command::export!`. With Wasmtime 48.0.1 or a compatible
+//! runtime:
+//!
 //! ```bash
+//! # wasm32-wasip3 component
+//! wasmtime run \
+//!   -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y \
+//!   -S inherit-env=y component.wasm
+//!
+//! # wasm32-wasip2 component (P2 std + P3 transport imports)
 //! wasmtime run -W component-model-async=y -S p3=y \
 //!   -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y \
 //!   -S inherit-env=y component.wasm
 //! ```
 //!
-//! `getrandom` 0.4 detects WASI Preview 2 automatically and provides the
-//! cryptographic randomness required for SCRAM authentication and TLS.
+//! `getrandom` 0.4 detects WASI Preview 2 and Preview 3 automatically and
+//! provides the cryptographic randomness required for SCRAM authentication
+//! and TLS.
 //!
 //! ## Tracing
 //!

@@ -1,2 +1,5 @@
 [target.wasm32-wasip2]
 runner = "wasmtime run -W component-model-async=y -S p3=y -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y -S inherit-env=y"
+
+[target.wasm32-wasip3]
+runner = "wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y -S tcp=y -S inherit-env=y"

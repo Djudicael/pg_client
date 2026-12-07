@@ -1,13 +1,9 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/pg-client",
-    "examples/*",
-    "tests/integration",
-]
+members = ["crates/pg-client", "examples/*", "tests/integration"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.91.1"
 license = "MIT OR Apache-2.0"
@@ -15,43 +11,44 @@ repository = "https://github.com/Djudicael/pg_client"
 
 [workspace.dependencies]
 # ── WASI 0.3 bindings ──
-wasip3 = "0.8"
+wasip3 = "0.11"
+wit-bindgen = { version = "0.64", default-features = false, features = [
+    "async",
+] }
 
 # ── Byte handling ──
-bytes = "1"            # Efficient byte buffer manipulation (zero-copy slices)
+bytes = "1" # Efficient byte buffer manipulation (zero-copy slices)
 
 # ── Crypto (pure Rust, WASI-compatible) ──
-sha2 = "0.11"          # SHA-256 for SCRAM auth
-hmac = "0.13"          # HMAC for SCRAM auth
-pbkdf2 = "0.13"        # PBKDF2 key derivation for SCRAM
-md-5 = "0.11"          # MD5 for legacy PG auth
-base64 = "0.23"        # Base64 for SCRAM encoding
+sha2 = "0.11" # SHA-224/256/384/512 for SCRAM TLS channel binding
 
 # ── TLS ──
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-webpki-roots = "1"            # Mozilla CA roots (embedded, no filesystem needed)
+rustls = { version = "0.23.48", default-features = false, features = ["std"] }
+rustls-pure = "0.15"                                                           # Optional pure-Rust PQC provider (TLS 1.3, ECDSA/Ed25519)
+webpki-roots = "1"                                                             # Mozilla CA roots (embedded, no filesystem needed)
 
 # ── Random ──
-getrandom = "0.4"      # CSPRNG interface — v0.4+ has WASI P2 auto-detection
+getrandom = "0.4" # CSPRNG interface — v0.4+ has WASI P2/P3 auto-detection
 
 # ── Error handling ──
-thiserror = "2"        # Derive Error trait
+thiserror = "2" # Derive Error trait
 
 # ── Logging ──
-tracing = "0.1"        # Structured logging / instrumentation
+tracing = "0.1"            # Structured logging / instrumentation
+tracing-subscriber = "0.3"
 
 # ── Async utilities ──
-futures-concurrency = "7"  # Async combinators (join, race, etc.) — no runtime dep
-async-channel = "2"    # Async channel for connection pooling
+futures-concurrency = "7" # Async combinators (join, race, etc.) — no runtime dep
+async-channel = "2"       # Async channel for connection pooling
 
 # ── Optional type integrations ──
 uuid = "1"
 serde_json = "1"
-chrono = "0.4"
+jiff = { version = "1.0", default-features = false, features = ["std"] }
 
 # ── Dev dependencies ──
 pretty_assertions = "1"
-proptest = "1"         # Property-based testing for protocol/types
-tempfile = "3"         # Temporary directories for integration tests
+proptest = "1"                                         # Property-based testing for protocol/types
+tempfile = "3"                                         # Temporary directories for integration tests
 tokio = { version = "1", features = ["rt", "macros"] }
 fallible-iterator = "0.2"

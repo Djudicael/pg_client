@@ -1221,7 +1221,7 @@ async fn build_pg_transport(config: &Config) -> Result<PgTransport<ClientTranspo
 ))]
 async fn build_pg_transport(_config: &Config) -> Result<PgTransport<ClientTransport>> {
     Err(PgError::Unsupported(
-        "no transport available for this target. Enable the 'tokio-transport' feature (recommended) or 'test-native' feature, or compile for wasm32-wasip2".into(),
+        "no transport available for this target. Enable the 'tokio-transport' feature (recommended) or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3".into(),
     ))
 }
 

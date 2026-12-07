@@ -1,5 +1,5 @@
-//! End-to-end command component for `wasi-pg-client` using P3 interfaces on
-//! Rust's `wasm32-wasip2` target.
+//! End-to-end command component for `wasi-pg-client` using WASI 0.3 interfaces on
+//! Rust's `wasm32-wasip2` or `wasm32-wasip3` target.
 //!
 //! This example exercises a representative slice of the PostgreSQL client API surface:
 //! 1. Connect and simple query (`SELECT 1`)
