@@ -29,19 +29,19 @@
 //!
 //! - **Full PostgreSQL wire protocol v3** — simple and extended query protocols
 //! - **Parameterized queries** — SQL injection prevention with `$1`, `$2` syntax
-//! - **Prepared statements** — with automatic LRU caching
+//! - **Prepared statements** — with LRU caching via `prepare_cached()` and `StatementCache`
 //! - **Streaming results** — O(1) memory for large queries via `RowStream`
 //! - **Parameterized streaming** — `query_params_stream()` for streaming with parameters
 //! - **Transactions** — RAII guards with automatic rollback on drop
 //! - **Savepoints** — nested transaction scopes
 //! - **COPY protocol** — bulk import/export with CSV and binary support
 //! - **LISTEN/NOTIFY** — asynchronous pub/sub with timeout support
-//! - **Post-quantum TLS** — via `rustls` (`aws-lc-rs` default with `X25519MLKEM768`, or opt-in pure-Rust `tls-pure`)
-//! - **SCRAM-SHA-256** and MD5 authentication
+//! - **Post-quantum TLS** — via `rustls` (`aws-lc-rs` default with `X25519MLKEM768`, or opt-in pure-Rust `tls-pure`), including custom CAs and mTLS
+//! - **SCRAM-SHA-256** (with channel binding policy) and opt-in **MD5** authentication, plus `require_auth` hardening
 //! - **Connection pooling** — via `wasi_pg_client::pool` module with `Mutex`-based thread safety
-//! - **Automatic reconnection** — with exponential backoff and session state rebuild
+//! - **Automatic reconnection** — with exponential backoff, jitter, and session state rebuild
 //! - **Retry policies** — for transient errors (serialization failures, deadlocks)
-//! - **Query cancellation** — out-of-band via `CancelToken` (with TLS support)
+//! - **Query cancellation** — out-of-band via `CancelToken` (with TLS/custom CA/mTLS support)
 //! - **Runtime parameter setting** — `set_param()` with automatic re-application on reconnect
 //! - **Structured logging** — via `tracing`
 //! - **Compiles to `wasm32-wasip3`, `wasm32-wasip2`**, and native targets
@@ -129,7 +129,7 @@ mod tracing_ext;
 
 // Core types
 pub use cancel::CancelToken;
-pub use config::{Config, ConfigError, TargetSessionAttrs};
+pub use config::{ChannelBinding, Config, ConfigError, RequireAuth, TargetSessionAttrs};
 pub use connection::{Connection, ConnectionState};
 pub use copy::{BinaryCopyWriter, CopyFormat, CopyIn, CopyOut};
 pub use notification::Notification;
@@ -190,17 +190,15 @@ pub mod prelude {
     pub use crate::types::{FromSql, ToSql, Type};
 }
 
-/// Runtime sanity check that `getrandom` is properly configured for WASI.
+/// Runtime sanity check that `getrandom` is properly configured for the target.
 ///
-/// Call this early (e.g. during `Connection::connect`) to get a clear panic
-/// message instead of a cryptic runtime failure deep inside crypto code.
-pub fn ensure_random_available() {
+/// Called early during [`Connection::connect`] so that a broken entropy source
+/// surfaces as a clear [`PgError::Other`] rather than a panic or cryptic crypto error.
+pub fn ensure_random_available() -> Result<()> {
     let mut buf = [0u8; 1];
-    if getrandom::fill(&mut buf).is_err() {
-        panic!(
-            "wasi-pg-client: getrandom failed. \
-             Ensure 'getrandom' is compiled with features=[\"custom\"] \
-             or a WASI-compatible backend when targeting a WASI target."
-        );
-    }
+    getrandom::fill(&mut buf).map_err(|e| {
+        PgError::Other(format!(
+            "cryptographic randomness unavailable via getrandom: {e}"
+        ))
+    })
 }

@@ -29,11 +29,6 @@ pub enum ErrorClass {
 }
 
 /// Detect if an error indicates the connection is broken, transient, or permanent.
-///
-/// This classifies errors into three categories:
-/// - **Broken**: The connection is definitely dead. Must reconnect.
-/// - **Transient**: The error might resolve on retry. Connection may still be alive.
-/// - **Permanent**: The error will not resolve on retry. Connection is still alive.
 pub fn classify_error(err: &PgError) -> ErrorClass {
     match err {
         // Connection is definitely broken
@@ -41,15 +36,30 @@ pub fn classify_error(err: &PgError) -> ErrorClass {
         PgError::Transport(TransportError::ConnectionReset) => ErrorClass::Broken,
         PgError::Transport(TransportError::UnexpectedEof) => ErrorClass::Broken,
         PgError::Transport(TransportError::ConnectionRefused) => ErrorClass::Broken,
+        PgError::Protocol(_) => ErrorClass::Broken,
 
-        // Transient errors — connection is alive, but the operation failed
-        PgError::Server(ref e) if e.is_serialization_failure() => ErrorClass::Transient,
-        PgError::Server(ref e) if e.is_deadlock_detected() => ErrorClass::Transient,
+        // Transient errors — connection may still be alive, or server is temporarily busy
+        PgError::Server(ref e)
+            if e.is_serialization_failure()
+                || e.is_deadlock_detected()
+                || e.is_cannot_connect_now()
+                || e.is_too_many_connections() =>
+        {
+            ErrorClass::Transient
+        }
         // Connection exceptions and server shutdowns indicate broken connection
-        PgError::Server(ref e) if e.is_connection_exception() => ErrorClass::Broken,
-        PgError::Server(ref e) if e.is_admin_shutdown() => ErrorClass::Broken,
-        PgError::Server(ref e) if e.is_crash_shutdown() => ErrorClass::Broken,
-        PgError::Transport(TransportError::Timeout) => ErrorClass::Transient,
+        PgError::Server(ref e)
+            if e.is_connection_exception()
+                || e.is_admin_shutdown()
+                || e.is_crash_shutdown()
+                || e.is_database_dropped()
+                || e.is_idle_session_timeout()
+                || e.is_idle_in_transaction_timeout() =>
+        {
+            ErrorClass::Broken
+        }
+        PgError::Transport(TransportError::Timeout)
+        | PgError::Transport(TransportError::DnsResolutionFailed { .. }) => ErrorClass::Transient,
         PgError::Timeout => ErrorClass::Transient,
 
         // I/O errors that indicate broken connections
@@ -82,6 +92,7 @@ mod tests {
     use super::*;
     use crate::error::PgServerError;
     use crate::error::PoolErrorVariant;
+    use crate::protocol::ProtocolError;
 
     fn make_server_error(code: &str, message: &str) -> PgError {
         PgError::Server(Box::new(PgServerError::from_fields(vec![
@@ -109,59 +120,70 @@ mod tests {
             classify_error(&PgError::Transport(TransportError::ConnectionRefused)),
             ErrorClass::Broken
         );
+        assert_eq!(
+            classify_error(&PgError::Protocol(ProtocolError::UnexpectedEof)),
+            ErrorClass::Broken
+        );
 
-        // Connection exception (080xx SQLSTATE class)
         let err = make_server_error("08006", "connection failure");
         assert_eq!(classify_error(&err), ErrorClass::Broken);
 
-        // Admin shutdown
         let err = make_server_error("57P01", "admin shutdown");
+        assert_eq!(classify_error(&err), ErrorClass::Broken);
+
+        let err = make_server_error("57P05", "idle session timeout");
+        assert_eq!(classify_error(&err), ErrorClass::Broken);
+
+        let err = make_server_error("25P03", "idle in transaction timeout");
         assert_eq!(classify_error(&err), ErrorClass::Broken);
     }
 
     #[test]
     fn test_classify_transient() {
-        // Serialization failure
         let err = make_server_error("40001", "could not serialize access");
         assert_eq!(classify_error(&err), ErrorClass::Transient);
 
-        // Deadlock detected
         let err = make_server_error("40P01", "deadlock detected");
         assert_eq!(classify_error(&err), ErrorClass::Transient);
 
-        // Transport timeout
+        let err = make_server_error("57P03", "cannot connect now");
+        assert_eq!(classify_error(&err), ErrorClass::Transient);
+
+        let err = make_server_error("53300", "too many connections");
+        assert_eq!(classify_error(&err), ErrorClass::Transient);
+
         assert_eq!(
             classify_error(&PgError::Transport(TransportError::Timeout)),
             ErrorClass::Transient
         );
+        assert_eq!(
+            classify_error(&PgError::Transport(TransportError::DnsResolutionFailed {
+                host: "db.local".into()
+            })),
+            ErrorClass::Transient
+        );
 
-        // Generic timeout
         assert_eq!(classify_error(&PgError::Timeout), ErrorClass::Transient);
     }
 
     #[test]
     fn test_classify_permanent() {
-        // Unique violation
         let err = make_server_error("23505", "duplicate key");
         assert_eq!(classify_error(&err), ErrorClass::Permanent);
 
-        // Syntax error
         let err = make_server_error("42601", "syntax error");
         assert_eq!(classify_error(&err), ErrorClass::Permanent);
 
-        // Config error
         assert_eq!(
             classify_error(&PgError::Config("bad config".into())),
             ErrorClass::Permanent
         );
 
-        // Auth error
         assert_eq!(
             classify_error(&PgError::Auth("bad password".into())),
             ErrorClass::Permanent
         );
 
-        // Type conversion error
         assert_eq!(
             classify_error(&PgError::TypeConversion(crate::types::Error::Conversion(
                 "conversion failed".into(),
@@ -193,13 +215,11 @@ mod tests {
 
     #[test]
     fn test_classify_unknown_errors() {
-        // Pool errors are treated as permanent
         assert_eq!(
             classify_error(&PgError::Pool(PoolErrorVariant::Exhausted)),
             ErrorClass::Permanent
         );
 
-        // InvalidState is permanent
         assert_eq!(
             classify_error(&PgError::InvalidState("wrong state".into())),
             ErrorClass::Permanent

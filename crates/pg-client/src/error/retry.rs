@@ -7,35 +7,24 @@
 use std::future::Future;
 
 use crate::error::PgError;
+use crate::protocol::TransactionStatus;
+
+async fn rollback_if_in_transaction(conn: &mut crate::Connection) {
+    if conn.transaction_status() != TransactionStatus::Idle {
+        let _ = conn.execute("ROLLBACK").await;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // with_retry
 // ---------------------------------------------------------------------------
 
-/// Execute an async operation with automatic retry on serialization failures.
+/// Execute an async operation with automatic retry on serialization failures
+/// and deadlocks.
 ///
-/// This is the most common retry pattern for PostgreSQL: when using
-/// `SERIALIZABLE` isolation level, concurrent transactions may conflict
-/// and the server returns a serialization failure (SQLSTATE `40001`).
-/// The correct response is to roll back and retry the entire transaction.
-///
-/// # Example
-///
-/// ```ignore
-/// use wasi_pg_client::error::retry::with_retry;
-///
-/// let result = with_retry(&mut conn, 3, |conn| async {
-///     let tx = conn.transaction().await?;
-///     tx.execute("UPDATE accounts SET balance = balance - 100").await?;
-///     tx.execute("UPDATE accounts SET balance = balance + 100").await?;
-///     tx.commit().await
-/// }).await?;
-/// ```
-///
-/// # Errors
-///
-/// Returns the last error if all retries are exhausted, or immediately
-/// returns any non-retryable error.
+/// If a failed attempt left the connection in an open or aborted transaction
+/// (for example because a [`Transaction`](crate::Transaction) guard was dropped
+/// on `?`), this helper rolls back the transaction before retrying.
 pub async fn with_retry<T, F, Fut>(
     conn: &mut crate::Connection,
     max_retries: u32,
@@ -50,17 +39,11 @@ where
         match f(conn).await {
             Ok(val) => return Ok(val),
             Err(PgError::Server(ref e))
-                if e.is_serialization_failure() && attempt < max_retries =>
+                if (e.is_serialization_failure() || e.is_deadlock_detected())
+                    && attempt < max_retries =>
             {
                 attempt += 1;
-                // The query/execute methods already drain to ReadyForQuery on error,
-                // so the connection is already idle. No need to call read_until_ready().
-                continue;
-            }
-            Err(PgError::Server(ref e)) if e.is_deadlock_detected() && attempt < max_retries => {
-                attempt += 1;
-                // The query/execute methods already drain to ReadyForQuery on error,
-                // so the connection is already idle. No need to call read_until_ready().
+                rollback_if_in_transaction(conn).await;
                 continue;
             }
             Err(e) => return Err(e),
@@ -88,8 +71,7 @@ where
             Ok(val) => return Ok(val),
             Err(e) if e.is_retryable() && attempt < max_retries => {
                 attempt += 1;
-                // For transport errors, the connection may be broken.
-                // The next attempt will fail quickly if so.
+                rollback_if_in_transaction(conn).await;
                 continue;
             }
             Err(e) => return Err(e),
@@ -108,7 +90,6 @@ mod tests {
 
     #[test]
     fn test_retry_on_serialization_failure() {
-        // Unit test: verify the retry logic classification
         let err = PgError::Server(Box::new(PgServerError::from_fields(vec![
             (b'S', "ERROR".to_string()),
             (b'C', "40001".to_string()),

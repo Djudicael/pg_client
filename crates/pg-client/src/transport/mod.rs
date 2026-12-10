@@ -13,10 +13,10 @@ pub mod tls;
 #[cfg(not(feature = "tls"))]
 mod tls;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+#[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
 mod native;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+#[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
 mod tokio_tcp;
 
 #[cfg(target_os = "wasi")]
@@ -26,9 +26,9 @@ mod tcp;
 pub use tcp::connect_with_timeout;
 
 #[cfg(target_os = "wasi")]
-pub(crate) use tcp::duration_to_wasi;
+pub(crate) use tcp::{connect_with_options, duration_to_wasi};
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+#[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
 pub use tokio_tcp::connect_with_timeout;
 
 #[allow(unused_imports)]
@@ -38,11 +38,11 @@ pub use error::TransportError;
 pub use params::ConnectionParams;
 pub use tls::{negotiate_tls, PgTransport, SslMode, TlsConfig, TlsInfo};
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+#[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
 #[allow(unused_imports)]
 pub use native::NativeTcpTransport;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+#[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
 #[allow(unused_imports)]
 pub use tokio_tcp::TokioTcpTransport;
 
@@ -59,13 +59,13 @@ pub use tcp::WasiTcpTransport;
 #[derive(Debug)]
 pub enum ClientTransport {
     /// Native (blocking) TCP transport for non-WASI testing.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+    #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
     Native(NativeTcpTransport),
     /// Tokio async TCP transport for native production builds.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+    #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
     Tokio(TokioTcpTransport),
     /// Native WASI 0.3 async TCP transport (supported on `wasm32-wasip2` and `wasm32-wasip3`).
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_os = "wasi")]
     Wasi(WasiTcpTransport),
     /// Mock transport for unit tests.
     #[cfg(test)]
@@ -76,18 +76,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.read(_buf).await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.read(_buf).await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.read(_buf).await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.read(_buf).await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -97,18 +97,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn write(&mut self, _buf: &[u8]) -> Result<usize, TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.write(_buf).await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.write(_buf).await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.write(_buf).await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.write(_buf).await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -118,18 +118,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn write_all(&mut self, _buf: &[u8]) -> Result<(), TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.write_all(_buf).await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.write_all(_buf).await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.write_all(_buf).await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.write_all(_buf).await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -139,18 +139,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn read_exact(&mut self, _buf: &mut [u8]) -> Result<(), TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.read_exact(_buf).await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.read_exact(_buf).await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.read_exact(_buf).await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.read_exact(_buf).await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -160,18 +160,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn flush(&mut self) -> Result<(), TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.flush().await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.flush().await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.flush().await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.flush().await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -181,18 +181,18 @@ impl AsyncTransport for ClientTransport {
     #[inline]
     async fn shutdown(&mut self) -> Result<(), TransportError> {
         match self {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
             ClientTransport::Native(t) => t.shutdown().await,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+            #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
             ClientTransport::Tokio(t) => t.shutdown().await,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_os = "wasi")]
             ClientTransport::Wasi(t) => t.shutdown().await,
             #[cfg(test)]
             ClientTransport::Mock(t) => t.shutdown().await,
             #[cfg(not(any(
-                all(not(target_arch = "wasm32"), feature = "test-native"),
-                all(not(target_arch = "wasm32"), feature = "tokio-transport"),
-                target_arch = "wasm32",
+                all(not(target_os = "wasi"), feature = "test-native"),
+                all(not(target_os = "wasi"), feature = "tokio-transport"),
+                target_os = "wasi",
                 test
             )))]
             _ => unreachable!("no transport enabled: enable 'tokio-transport' or 'test-native' feature, or compile for wasm32-wasip2 or wasm32-wasip3"),
@@ -267,6 +267,10 @@ pub struct MockTransport {
     pub flushed: bool,
     /// Whether shutdown has been called.
     pub shutdown_called: bool,
+    /// Optional override for `is_secure()`.
+    secure: bool,
+    /// Optional override for `tls_server_end_point()`.
+    channel_binding: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -280,7 +284,21 @@ impl MockTransport {
             closed: false,
             flushed: false,
             shutdown_called: false,
+            secure: false,
+            channel_binding: None,
         }
+    }
+
+    /// Mark the mock transport as TLS-secured (for auth tests).
+    pub fn with_secure(mut self, secure: bool) -> Self {
+        self.secure = secure;
+        self
+    }
+
+    /// Configure channel binding bytes for the mock transport.
+    pub fn with_channel_binding(mut self, binding: Vec<u8>) -> Self {
+        self.channel_binding = Some(binding);
+        self
     }
 
     /// Limit the number of bytes returned by each `read` call.
@@ -302,8 +320,12 @@ impl MockTransport {
 
 #[cfg(test)]
 impl AsyncTransport for MockTransport {
+    fn is_secure(&self) -> bool {
+        self.secure
+    }
+
     fn tls_server_end_point(&self) -> Option<Vec<u8>> {
-        None
+        self.channel_binding.clone()
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {

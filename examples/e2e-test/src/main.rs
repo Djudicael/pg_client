@@ -198,8 +198,37 @@ async fn run_e2e() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[e2e]   ✓ Statement closed");
     }
 
-    // ── 7. Close connection ────────────────────────────────────────────────
-    eprintln!("[e2e] Test 7: Close connection");
+    // ── 7. Notification timeout cancellation & stream framing integrity ────
+    eprintln!("[e2e] Test 7: LISTEN/NOTIFY timeout cancellation");
+    {
+        conn.listen("e2e_cancel_safe").await?;
+        let timed_out = conn
+            .wait_for_notification(Some(std::time::Duration::from_millis(50)))
+            .await?;
+        assert!(
+            timed_out.is_none(),
+            "expected notification wait to time out"
+        );
+
+        // Verify the connection's TCP/TLS stream framing is intact after read cancellation.
+        let check = conn.query("SELECT 42 AS after_timeout").await?;
+        let val: i32 = check.rows()[0].get(0)?;
+        assert_eq!(val, 42, "expected 42 after cancelled notification read");
+
+        // Send and receive a real notification on the same connection.
+        conn.notify("e2e_cancel_safe", "ping").await?;
+        let notif = conn
+            .wait_for_notification(Some(std::time::Duration::from_secs(2)))
+            .await?
+            .expect("expected notification payload");
+        assert_eq!(notif.channel, "e2e_cancel_safe");
+        assert_eq!(notif.payload, "ping");
+        conn.unlisten_all().await?;
+        eprintln!("[e2e]   ✓ Notification timeout cancellation + post-timeout query + delivery");
+    }
+
+    // ── 8. Close connection ────────────────────────────────────────────────
+    eprintln!("[e2e] Test 8: Close connection");
     {
         conn.close().await?;
         eprintln!("[e2e]   ✓ Connection closed");

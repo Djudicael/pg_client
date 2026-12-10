@@ -4,53 +4,105 @@
 //! which implements the full client-side state machine.
 
 use crate::protocol::{
-    authentication::sasl::{ChannelBinding, ScramSha256, SCRAM_SHA_256, SCRAM_SHA_256_PLUS},
+    authentication::sasl::{
+        ChannelBinding as SaslChannelBinding, ScramSha256, SCRAM_SHA_256, SCRAM_SHA_256_PLUS,
+    },
     BackendMessage, FrontendMessage,
 };
 
-use crate::auth::{format_error_fields, AuthError, Codec};
-use crate::config::Config;
+use crate::auth::{parse_server_error, AuthError, Codec};
+use crate::config::{ChannelBinding, Config};
 use crate::transport::AsyncTransport;
 
 #[cfg(feature = "tracing")]
 use crate::tracing_ext::TARGET_AUTH;
 
+/// Maximum PBKDF2 iteration count accepted from the server to prevent CPU DoS
+/// from a malicious server or MITM.
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+
 struct SelectedScramMechanism {
     mechanism: &'static str,
-    channel_binding: ChannelBinding,
+    channel_binding: SaslChannelBinding,
 }
 
 fn select_scram_mechanism<T: AsyncTransport>(
     transport: &T,
     mechanisms: &[String],
+    policy: ChannelBinding,
 ) -> Result<SelectedScramMechanism, AuthError> {
     let has_scram = mechanisms.iter().any(|m| m == SCRAM_SHA_256);
     let has_scram_plus = mechanisms.iter().any(|m| m == SCRAM_SHA_256_PLUS);
-    let channel_binding = transport.tls_server_end_point();
+    let binding_bytes = transport.tls_server_end_point();
 
-    if has_scram_plus {
-        if let Some(binding) = channel_binding {
-            return Ok(SelectedScramMechanism {
-                mechanism: SCRAM_SHA_256_PLUS,
-                channel_binding: ChannelBinding::tls_server_end_point(binding),
-            });
+    match policy {
+        ChannelBinding::Disable => {
+            if has_scram {
+                return Ok(SelectedScramMechanism {
+                    mechanism: SCRAM_SHA_256,
+                    channel_binding: SaslChannelBinding::unsupported(),
+                });
+            }
+            Err(AuthError::UnsupportedSaslMechanisms(mechanisms.to_vec()))
+        }
+        ChannelBinding::Require => {
+            if has_scram_plus {
+                if let Some(binding) = binding_bytes {
+                    return Ok(SelectedScramMechanism {
+                        mechanism: SCRAM_SHA_256_PLUS,
+                        channel_binding: SaslChannelBinding::tls_server_end_point(binding),
+                    });
+                }
+            }
+            Err(AuthError::ChannelBindingRequired)
+        }
+        ChannelBinding::Prefer => {
+            if has_scram_plus {
+                if let Some(binding) = binding_bytes {
+                    return Ok(SelectedScramMechanism {
+                        mechanism: SCRAM_SHA_256_PLUS,
+                        channel_binding: SaslChannelBinding::tls_server_end_point(binding),
+                    });
+                }
+            }
+
+            if has_scram {
+                let channel_binding = if binding_bytes.is_some() {
+                    SaslChannelBinding::unrequested()
+                } else {
+                    SaslChannelBinding::unsupported()
+                };
+
+                return Ok(SelectedScramMechanism {
+                    mechanism: SCRAM_SHA_256,
+                    channel_binding,
+                });
+            }
+
+            Err(AuthError::UnsupportedSaslMechanisms(mechanisms.to_vec()))
         }
     }
+}
 
-    if has_scram {
-        let channel_binding = if channel_binding.is_some() {
-            ChannelBinding::unrequested()
-        } else {
-            ChannelBinding::unsupported()
-        };
-
-        return Ok(SelectedScramMechanism {
-            mechanism: SCRAM_SHA_256,
-            channel_binding,
-        });
+/// Validate the PBKDF2 iteration count in SCRAM `server-first-message` before
+/// handing it to `postgres_protocol::authentication::sasl::ScramSha256::update`.
+fn validate_scram_iterations(server_first: &[u8]) -> Result<(), AuthError> {
+    let text = std::str::from_utf8(server_first)
+        .map_err(|_| AuthError::Scram("server-first message is not valid UTF-8".into()))?;
+    for attr in text.split(',') {
+        if let Some(iter_str) = attr.strip_prefix("i=") {
+            let iterations: u32 = iter_str.parse().map_err(|_| {
+                AuthError::Scram(format!("invalid SCRAM iteration count: '{iter_str}'"))
+            })?;
+            if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+                return Err(AuthError::Scram(format!(
+                    "SCRAM iteration count {iterations} is out of allowed range (1..={MAX_SCRAM_ITERATIONS})"
+                )));
+            }
+            return Ok(());
+        }
     }
-
-    Err(AuthError::UnsupportedSaslMechanisms(mechanisms.to_vec()))
+    Ok(())
 }
 
 /// Perform SCRAM-SHA-256 authentication.
@@ -61,7 +113,7 @@ pub async fn auth<T: AsyncTransport>(
     mechanisms: &[String],
 ) -> Result<(), AuthError> {
     let password = config.get_password().ok_or(AuthError::PasswordRequired)?;
-    let selected = select_scram_mechanism(transport, mechanisms)?;
+    let selected = select_scram_mechanism(transport, mechanisms, config.get_channel_binding())?;
 
     let mut scram = ScramSha256::new(password.as_bytes(), selected.channel_binding);
 
@@ -89,11 +141,12 @@ pub async fn auth<T: AsyncTransport>(
     let server_first = match msg {
         BackendMessage::AuthenticationSaslContinue(body) => body.data().to_vec(),
         BackendMessage::ErrorResponse(body) => {
-            let msg = format_error_fields(&body)?;
-            return Err(AuthError::ServerError(msg));
+            return Err(AuthError::ServerError(Box::new(parse_server_error(&body)?)));
         }
         _ => return Err(AuthError::UnexpectedMessage),
     };
+
+    validate_scram_iterations(&server_first)?;
 
     scram
         .update(&server_first)
@@ -114,8 +167,7 @@ pub async fn auth<T: AsyncTransport>(
     let server_final = match msg {
         BackendMessage::AuthenticationSaslFinal(body) => body.data().to_vec(),
         BackendMessage::ErrorResponse(body) => {
-            let msg = format_error_fields(&body)?;
-            return Err(AuthError::ServerError(msg));
+            return Err(AuthError::ServerError(Box::new(parse_server_error(&body)?)));
         }
         _ => return Err(AuthError::UnexpectedMessage),
     };
@@ -176,7 +228,8 @@ mod tests {
         };
         let mechanisms = vec![SCRAM_SHA_256.to_string(), SCRAM_SHA_256_PLUS.to_string()];
 
-        let selected = select_scram_mechanism(&transport, &mechanisms).unwrap();
+        let selected =
+            select_scram_mechanism(&transport, &mechanisms, ChannelBinding::Prefer).unwrap();
         assert_eq!(selected.mechanism, SCRAM_SHA_256_PLUS);
     }
 
@@ -185,8 +238,42 @@ mod tests {
         let transport = BindingTransport { binding: None };
         let mechanisms = vec![SCRAM_SHA_256.to_string(), SCRAM_SHA_256_PLUS.to_string()];
 
-        let selected = select_scram_mechanism(&transport, &mechanisms).unwrap();
+        let selected =
+            select_scram_mechanism(&transport, &mechanisms, ChannelBinding::Prefer).unwrap();
         assert_eq!(selected.mechanism, SCRAM_SHA_256);
+    }
+
+    #[test]
+    fn test_select_scram_mechanism_disable_ignores_plus() {
+        let transport = BindingTransport {
+            binding: Some(vec![1, 2, 3, 4]),
+        };
+        let mechanisms = vec![SCRAM_SHA_256.to_string(), SCRAM_SHA_256_PLUS.to_string()];
+
+        let selected =
+            select_scram_mechanism(&transport, &mechanisms, ChannelBinding::Disable).unwrap();
+        assert_eq!(selected.mechanism, SCRAM_SHA_256);
+    }
+
+    #[test]
+    fn test_select_scram_mechanism_require_rejects_downgrade() {
+        let transport = BindingTransport {
+            binding: Some(vec![1, 2, 3, 4]),
+        };
+        // Server stripped SCRAM-SHA-256-PLUS
+        let mechanisms = vec![SCRAM_SHA_256.to_string()];
+        let err = select_scram_mechanism(&transport, &mechanisms, ChannelBinding::Require)
+            .err()
+            .expect("expected ChannelBindingRequired error");
+        assert!(matches!(err, AuthError::ChannelBindingRequired));
+
+        // No TLS channel binding available
+        let plain_transport = BindingTransport { binding: None };
+        let both = vec![SCRAM_SHA_256.to_string(), SCRAM_SHA_256_PLUS.to_string()];
+        let err2 = select_scram_mechanism(&plain_transport, &both, ChannelBinding::Require)
+            .err()
+            .expect("expected ChannelBindingRequired error");
+        assert!(matches!(err2, AuthError::ChannelBindingRequired));
     }
 
     #[test]
@@ -194,10 +281,24 @@ mod tests {
         let transport = BindingTransport { binding: None };
         let mechanisms = vec![SCRAM_SHA_256_PLUS.to_string()];
 
-        let err = match select_scram_mechanism(&transport, &mechanisms) {
+        let err = match select_scram_mechanism(&transport, &mechanisms, ChannelBinding::Prefer) {
             Ok(_) => panic!("expected unsupported SASL mechanism error"),
             Err(err) => err,
         };
         assert!(matches!(err, AuthError::UnsupportedSaslMechanisms(_)));
+    }
+
+    #[test]
+    fn test_validate_scram_iterations_bounds() {
+        assert!(validate_scram_iterations(b"r=abc,s=def,i=4096").is_ok());
+        assert!(validate_scram_iterations(b"r=abc,s=def,i=1000000").is_ok());
+        assert!(matches!(
+            validate_scram_iterations(b"r=abc,s=def,i=0"),
+            Err(AuthError::Scram(_))
+        ));
+        assert!(matches!(
+            validate_scram_iterations(b"r=abc,s=def,i=100000000"),
+            Err(AuthError::Scram(_))
+        ));
     }
 }

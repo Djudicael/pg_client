@@ -14,9 +14,6 @@ mod inner {
             self.0.lock().expect("Mutex poisoned")
         }
     }
-
-    unsafe impl<T: Send> Send for Mutex<T> {}
-    unsafe impl<T: Send> Sync for Mutex<T> {}
 }
 
 #[cfg(target_arch = "wasm32")]

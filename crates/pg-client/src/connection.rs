@@ -4,21 +4,33 @@
 //! It handles the connection lifecycle, authentication, protocol state, and graceful close.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 
 use crate::auth::{self, ServerParams};
-use crate::config::Config;
+use crate::config::{Config, TargetSessionAttrs};
 use crate::ensure_random_available;
 use crate::error::{Error, PgError, Result};
 use crate::notification::Notification;
-use crate::query::{Notice, NoticeHandler};
+use crate::query::{Notice, NoticeHandler, StatementCache};
 use crate::transport::{
     AsyncTransport, BufferedTransport, ClientTransport, PgTransport, SslMode, TlsConfig,
 };
 
 #[cfg(feature = "tracing")]
 use crate::tracing_ext::{TARGET_CONNECTION, TARGET_NOTIFICATION, TARGET_RECONNECT};
+
+/// Default per-connection prepared statement LRU cache capacity.
+const DEFAULT_STATEMENT_CACHE_CAPACITY: usize = 64;
+
+/// Process-global monotonic connection ID generator so prepared statements can
+/// be bound to the exact connection that prepared them.
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_connection_id() -> u64 {
+    NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 // ---------------------------------------------------------------------------
 // Connection state machine
@@ -75,6 +87,7 @@ impl ConnectionState {
 /// The connection is established when `Connection::connect` is called and is closed when the
 /// connection is dropped. The connection can be used to execute queries and manage transactions.
 pub struct Connection {
+    pub(crate) connection_id: u64,
     pub(crate) transport: PgTransport<ClientTransport>,
     pub(crate) codec: auth::Codec,
     pub(crate) server_params: ServerParams,
@@ -83,10 +96,17 @@ pub struct Connection {
     pub(crate) transaction_status: TransactionStatus,
     pub(crate) notification_queue: VecDeque<Notification>,
     pub(crate) notice_handler: Option<NoticeHandler>,
-    pub(crate) statement_counter: u32,
     /// Whether the connection needs recovery (e.g., a RowStream was dropped
     /// before being fully consumed).
     pub(crate) needs_recovery: bool,
+    /// Whether an uncommitted `Transaction` or cursor-owned transaction was
+    /// dropped and must be rolled back before the next operation.
+    pub(crate) needs_rollback: bool,
+    /// Named portals abandoned inside a user transaction that must be closed
+    /// before the next operation.
+    pub(crate) pending_close_portals: Vec<String>,
+    /// Per-connection LRU prepared statement cache.
+    pub(crate) statement_cache: StatementCache,
     /// Health and reconnection state.
     pub(crate) health: crate::reconnect::session::ConnectionHealth,
     /// Session state tracking for reconnection.
@@ -106,24 +126,33 @@ impl Connection {
     /// 3. Performs the PostgreSQL startup handshake.
     /// 4. Authenticates with the server.
     /// 5. Collects server parameters until `ReadyForQuery`.
+    /// 6. Enforces `target_session_attrs` if configured.
     #[must_use = "connection errors should be checked"]
     pub async fn connect(config: &Config) -> Result<Self> {
         #[cfg(feature = "tracing")]
-        let span = tracing::info_span!(
-            target: TARGET_CONNECTION,
-            "connect",
-            host = %config.get_host(),
-            port = config.get_port(),
-            database = ?config.get_database(),
-            user = %config.get_user(),
-        );
-        #[cfg(feature = "tracing")]
-        let _enter = span.enter();
+        {
+            use tracing::Instrument;
+            let span = tracing::info_span!(
+                target: TARGET_CONNECTION,
+                "connect",
+                host = %config.get_host(),
+                port = config.get_port(),
+                database = ?config.get_database(),
+                user = %config.get_user(),
+            );
+            Self::connect_inner(config).instrument(span).await
+        }
+        #[cfg(not(feature = "tracing"))]
+        {
+            Self::connect_inner(config).await
+        }
+    }
 
-        ensure_random_available();
+    async fn connect_inner(config: &Config) -> Result<Self> {
+        ensure_random_available()?;
 
         let mut transport = build_pg_transport(config).await?;
-        let mut codec = auth::Codec::new();
+        let mut codec = auth::Codec::with_max_buffered_bytes(config.get_max_message_size());
 
         // Send StartupMessage
         #[cfg(feature = "tracing")]
@@ -142,9 +171,15 @@ impl Connection {
             .map_err(Error::from)?;
 
         #[cfg(feature = "tracing")]
-        tracing::info!(target: TARGET_CONNECTION, server_version = %server_params.server_version, process_id = server_params.process_id, "Connection established successfully");
+        tracing::info!(
+            target: TARGET_CONNECTION,
+            server_version = %server_params.server_version,
+            process_id = server_params.process_id,
+            "Connection established successfully"
+        );
 
-        Ok(Self {
+        let mut conn = Self {
+            connection_id: next_connection_id(),
             transport,
             codec,
             server_params,
@@ -153,24 +188,62 @@ impl Connection {
             transaction_status: TransactionStatus::Idle,
             notification_queue: VecDeque::new(),
             notice_handler: None,
-            statement_counter: 0,
             needs_recovery: false,
+            needs_rollback: false,
+            pending_close_portals: Vec::new(),
+            statement_cache: StatementCache::new(DEFAULT_STATEMENT_CACHE_CAPACITY),
             health: crate::reconnect::session::ConnectionHealth::new(),
             session_state: crate::reconnect::session::SessionState::new(),
-        })
+        };
+
+        // Enforce target_session_attrs if requested.
+        let target_attrs = config.get_target_session_attrs();
+        if target_attrs != TargetSessionAttrs::Any {
+            let is_read_only = match conn.query_one("SHOW transaction_read_only").await {
+                Ok(Some(row)) => row
+                    .get::<String>(0)
+                    .map(|v| v.eq_ignore_ascii_case("on"))
+                    .unwrap_or(false),
+                Ok(None) => false,
+                Err(e) => {
+                    conn.abort().await;
+                    return Err(e);
+                }
+            };
+
+            match (target_attrs, is_read_only) {
+                (TargetSessionAttrs::ReadWrite, true) => {
+                    let _ = conn.close().await;
+                    return Err(PgError::Config(
+                        "server session is read-only, but target_session_attrs=read-write was requested".into(),
+                    ));
+                }
+                (TargetSessionAttrs::ReadOnly, false) => {
+                    let _ = conn.close().await;
+                    return Err(PgError::Config(
+                        "server session is read-write, but target_session_attrs=read-only was requested".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(conn)
     }
 
     /// Connect with automatic retry using the given retry policy.
     ///
-    /// This is useful for connection establishment that may fail transiently
-    /// (e.g. the server is temporarily unavailable). The retry policy
-    /// controls the number of attempts and the delay between them.
+    /// Only retries transient transport/server-startup failures; permanent
+    /// errors (wrong password, TLS verification failure, invalid config) fail
+    /// immediately without retrying.
     #[must_use = "connection errors should be checked"]
     pub async fn connect_with_retry(
         config: &Config,
         retry_policy: &crate::reconnect::RetryPolicy,
     ) -> Result<Self> {
-        retry_policy.retry(|| Self::connect(config)).await
+        retry_policy
+            .retry_if(|| Self::connect(config), |e| e.is_connect_retryable())
+            .await
     }
 
     /// Convenience: connect from a connection string (URI or key-value format).
@@ -191,6 +264,158 @@ impl Connection {
     }
 
     // =======================================================================
+    // Wire I/O helpers (automatically mark connection broken on fatal I/O)
+    // =======================================================================
+
+    pub(crate) async fn read_msg(&mut self) -> Result<BackendMessage> {
+        match self.codec.read_message(&mut self.transport).await {
+            Ok(msg) => Ok(msg),
+            Err(e) => {
+                let err: PgError = e.into();
+                self.mark_broken_if_needed(&err);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn send_msg(&mut self, msg: &FrontendMessage) -> Result<()> {
+        match self.codec.send(&mut self.transport, msg).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let err: PgError = e.into();
+                self.mark_broken_if_needed(&err);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn write_msg(&mut self, msg: &FrontendMessage) -> Result<()> {
+        match self.codec.encode_and_write(&mut self.transport, msg).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let err: PgError = e.into();
+                self.mark_broken_if_needed(&err);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn flush_transport(&mut self) -> Result<()> {
+        match self.transport.flush().await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let err = PgError::Transport(e);
+                self.mark_broken_if_needed(&err);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn mark_broken_if_needed(&mut self, err: &PgError) {
+        if err.is_connection_broken() {
+            self.health.mark_broken();
+            self.state = ConnectionState::Closed;
+        }
+    }
+
+    pub(crate) fn on_ready_for_query(&mut self, status: TransactionStatus) {
+        self.transaction_status = status;
+        self.session_state
+            .set_in_transaction(status != TransactionStatus::Idle);
+        self.state = ConnectionState::Idle;
+        self.health.mark_alive();
+    }
+
+    pub(crate) fn push_notification(&mut self, notification: Notification) {
+        let limit = self.config.get_max_notification_queue();
+        if self.notification_queue.len() >= limit {
+            self.notification_queue.pop_front();
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                target: TARGET_NOTIFICATION,
+                limit = limit,
+                "Notification queue full; dropping oldest notification"
+            );
+        }
+        self.notification_queue.push_back(notification);
+    }
+
+    /// Ensure the connection is ready for a new command:
+    /// 1. Rejects closed connections.
+    /// 2. Drains unread stream messages if `needs_recovery` is set.
+    /// 3. Closes any named portals abandoned inside a user transaction.
+    /// 4. Rolls back any dropped uncommitted transaction / cursor-owned transaction.
+    pub(crate) async fn ensure_ready(&mut self) -> Result<()> {
+        if self.is_closed() {
+            return Err(PgError::ConnectionClosed);
+        }
+        if self.needs_recovery {
+            self.recover().await?;
+        }
+        if !self.pending_close_portals.is_empty() {
+            let portals = std::mem::take(&mut self.pending_close_portals);
+            for portal in portals {
+                self.close_portal_by_name(&portal).await?;
+            }
+        }
+        if self.needs_rollback {
+            self.needs_rollback = false;
+            if self.transaction_status != TransactionStatus::Idle {
+                self.rollback_internal().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close a named portal on the server without triggering `ensure_ready`.
+    pub(crate) async fn close_portal_by_name(&mut self, portal_name: &str) -> Result<()> {
+        self.transition(ConnectionState::ActiveExtendedQuery)?;
+        self.write_msg(&FrontendMessage::Close {
+            variant: b'P',
+            name: portal_name.to_string(),
+        })
+        .await?;
+        self.write_msg(&FrontendMessage::Sync).await?;
+        self.flush_transport().await?;
+
+        loop {
+            let msg = self.read_msg().await?;
+            if self.handle_async_message(&msg) {
+                continue;
+            }
+            match msg {
+                BackendMessage::CloseComplete => {}
+                BackendMessage::ReadyForQuery(body) => {
+                    let status = TransactionStatus::from_u8(body.status())
+                        .unwrap_or(TransactionStatus::Idle);
+                    self.on_ready_for_query(status);
+                    break;
+                }
+                BackendMessage::ErrorResponse(body) => {
+                    let server_err =
+                        crate::error::PgServerError::from_error_body(&body).map_err(PgError::Io)?;
+                    self.read_until_ready().await?;
+                    let err = PgError::Server(Box::new(server_err));
+                    self.mark_broken_if_needed(&err);
+                    return Err(err);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Send a `ROLLBACK` simple query without triggering `ensure_ready`.
+    pub(crate) async fn rollback_internal(&mut self) -> Result<()> {
+        self.transition(ConnectionState::ActiveSimpleQuery)?;
+        self.send_msg(&FrontendMessage::Query {
+            sql: "ROLLBACK".to_string(),
+        })
+        .await?;
+        self.read_until_ready().await
+    }
+
+    // =======================================================================
     // Accessors
     // =======================================================================
 
@@ -199,16 +424,16 @@ impl Connection {
         &self.config
     }
 
-    fn escape_sql_literal(value: &str) -> String {
-        value.replace('\\', "\\\\").replace('\'', "''")
+    /// Returns the maximum buffered backend message size in bytes.
+    pub fn max_message_size(&self) -> usize {
+        self.codec.max_buffered_bytes()
     }
 
-    pub(crate) fn build_set_param_sql(key: &str, value: &str) -> String {
-        format!(
-            "SET {} = '{}'",
-            crate::transaction::quote_identifier(key),
-            Self::escape_sql_literal(value)
-        )
+    /// Updates the maximum buffered backend message size in bytes at runtime.
+    pub fn set_max_message_size(&mut self, bytes: usize) {
+        let clamped = bytes.max(4096);
+        self.config.max_message_size = clamped;
+        self.codec.set_max_buffered_bytes(clamped);
     }
 
     pub(crate) fn build_listen_sql(channel: &str) -> String {
@@ -219,19 +444,14 @@ impl Connection {
         format!("UNLISTEN {}", crate::transaction::quote_identifier(channel))
     }
 
-    /// Set a runtime parameter on the server.
+    /// Set a runtime parameter on the server using parameterized `set_config($1, $2, false)`.
     ///
-    /// Sends `SET key = value` and tracks the change in [`SessionState`]
-    /// for automatic re-application on reconnection.
-    ///
-    /// # Example
-    /// ```ignore
-    /// conn.set_param("timezone", "UTC").await?;
-    /// ```
+    /// Preserves all characters verbatim (including backslashes and quotes) and
+    /// tracks the change in [`SessionState`] for automatic re-application on reconnection.
     #[must_use = "set_param errors should be checked"]
     pub async fn set_param(&mut self, key: &str, value: &str) -> Result<()> {
-        let sql = Self::build_set_param_sql(key, value);
-        self.execute(&sql).await?;
+        self.execute_params("SELECT set_config($1, $2, false)", &[&key, &value])
+            .await?;
         self.session_state.track_set_guc(key, value);
         Ok(())
     }
@@ -303,20 +523,8 @@ impl Connection {
 
     /// Get a cancellation token for this connection.
     ///
-    /// The token can be sent to another task or thread to cancel a
-    /// running query. It contains the host, port, process ID, and
-    /// secret key needed to send an out-of-band cancellation request.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let token = conn.cancel_token();
-    ///
-    /// // In another task:
-    /// tokio::spawn(async move {
-    ///     tokio::time::sleep(Duration::from_secs(5)).await;
-    ///     token.cancel().await.unwrap();
-    /// });
-    /// ```
+    /// Propagates host, port, process ID, secret key, and TLS configuration
+    /// (including custom CA and mTLS credentials).
     pub fn cancel_token(&self) -> crate::cancel::CancelToken {
         crate::cancel::CancelToken {
             host: self.config.host.clone(),
@@ -325,6 +533,11 @@ impl Connection {
             secret_key: self.server_params.secret_key,
             ssl_mode: self.config.ssl_mode,
             accept_invalid_certs: self.config.accept_invalid_certs,
+            ca_cert: self.config.ca_cert.clone(),
+            client_cert: self.config.client_cert.clone(),
+            client_key: self.config.client_key.clone(),
+            #[cfg(feature = "tls")]
+            crypto_provider: self.config.crypto_provider.clone(),
         }
     }
 
@@ -363,38 +576,67 @@ impl Connection {
     /// Check if the connection is still alive by sending a simple query.
     #[must_use = "ping errors should be checked"]
     pub async fn ping(&mut self) -> Result<()> {
-        self.query("SELECT 1").await?;
+        self.execute("SELECT 1").await?;
         self.health.mark_alive();
         Ok(())
     }
 
     /// Check connection state without sending a query.
-    /// Examines the transport and protocol state.
+    /// Examines the transport health and protocol state.
     pub fn is_healthy(&self) -> bool {
-        !self.is_closed() && self.transaction_status != crate::protocol::TransactionStatus::Failed
+        !self.is_closed()
+            && self.health.is_alive()
+            && self.state == ConnectionState::Idle
+            && !self.needs_recovery
+            && !self.needs_rollback
+            && self.transaction_status != TransactionStatus::Failed
     }
 
-    /// Reset the connection state (clear failed transaction, discard temp objects).
+    /// Returns `true` if the connection is clean and safe to return to a pool
+    /// synchronously (idle protocol state, no open or failed transaction, no
+    /// pending recovery/rollback/portal cleanup, and healthy transport).
+    #[cfg_attr(not(feature = "pool"), allow(dead_code))]
+    pub(crate) fn is_clean_for_pool(&self) -> bool {
+        self.is_healthy()
+            && self.transaction_status == TransactionStatus::Idle
+            && self.pending_close_portals.is_empty()
+    }
+
+    /// Reset the connection state (drain recovery, roll back open/failed
+    /// transaction, discard temp objects/session state, clear caches).
     #[must_use = "reset errors should be checked"]
     pub async fn reset(&mut self) -> Result<()> {
-        if self.transaction_status == crate::protocol::TransactionStatus::Failed
-            || self.transaction_status == crate::protocol::TransactionStatus::InTransaction
+        if self.is_closed() {
+            return Err(PgError::ConnectionClosed);
+        }
+        if self.needs_recovery {
+            self.recover().await?;
+        }
+        self.pending_close_portals.clear();
+        self.needs_rollback = false;
+
+        if self.transaction_status == TransactionStatus::Failed
+            || self.transaction_status == TransactionStatus::InTransaction
         {
-            self.execute("ROLLBACK").await?;
+            self.rollback_internal().await?;
         }
         self.execute("DISCARD ALL").await?;
         self.session_state.clear();
+        let _ = self.statement_cache.clear();
+        self.notification_queue.clear();
         Ok(())
     }
 
     /// Whether the connection needs recovery (e.g., a `RowStream` was dropped
     /// before being fully consumed).
-    ///
-    /// When this returns `true`, the connection may have unread protocol
-    /// messages in its buffer. Call [`Connection::recover`] to drain them
-    /// and restore the connection to a usable state.
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
+    }
+
+    /// Whether an uncommitted transaction or cursor-owned transaction was
+    /// dropped and awaits rollback.
+    pub fn needs_rollback(&self) -> bool {
+        self.needs_rollback
     }
 
     /// Recover the connection after an incomplete stream consumption.
@@ -420,14 +662,10 @@ impl Connection {
     /// This is a fast check based on internal state. It does not send a query.
     /// For a definitive check, use `ping()`.
     pub fn is_alive(&self) -> bool {
-        self.health.is_alive()
+        self.health.is_alive() && !self.is_closed()
     }
 
     /// Check if the connection might be broken based on time since last use.
-    ///
-    /// Returns true if the connection hasn't been confirmed alive in longer
-    /// than the specified threshold. This is a heuristic — the connection
-    /// might still be alive, but it's worth checking before use.
     pub fn is_stale(&self, threshold: std::time::Duration) -> bool {
         match self.health.last_confirmed_alive() {
             Some(last) => last.elapsed() > threshold,
@@ -447,61 +685,59 @@ impl Connection {
 
     /// Attempt to reconnect this connection.
     ///
-    /// This closes the current (broken) connection and establishes a new one
-    /// using the original configuration. If `rebuild_session` is enabled in
-    /// the reconnection config, registered reconnect initialization SQL is
-    /// replayed first and tracked session state (LISTEN channels, GUC
-    /// parameters) is rebuilt afterwards.
-    ///
-    /// # Safety
-    ///
-    /// This should only be called when the connection is known to be broken.
-    /// Calling this on a live connection will close it and create a new one,
-    /// which may cause server-side state to be lost.
+    /// Closes the current connection and establishes a new one using the
+    /// original configuration. If `rebuild_session` is enabled, registered
+    /// reconnect initialization SQL is replayed first and tracked session state
+    /// (`LISTEN` channels, `set_param` GUCs) is rebuilt afterwards.
     #[must_use = "reconnection errors should be checked"]
     pub async fn reconnect(&mut self) -> crate::error::Result<()> {
-        let session_state = self.session_state.clone();
+        let saved_state = self.session_state.clone();
 
         #[cfg(feature = "tracing")]
         tracing::info!(
             target: TARGET_RECONNECT,
             reconnect_count = self.health.reconnect_count(),
-            has_session_state = session_state.has_state(),
-            has_reconnect_init_sql = session_state.reconnect_init_sql().is_some(),
+            has_session_state = saved_state.has_state(),
+            has_reconnect_init_sql = saved_state.reconnect_init_sql().is_some(),
             "Attempting to reconnect"
         );
 
-        // 1. Close the old connection (best-effort — it's probably already broken)
+        // 1. Mark closed/broken and shut down old transport.
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_RECONNECT, "Shutting down old transport before reconnect");
         self.health.mark_broken();
+        self.state = ConnectionState::Closed;
         if let Err(e) = self.transport.shutdown().await {
             #[cfg(feature = "tracing")]
             tracing::debug!(target: TARGET_RECONNECT, error = %e, "Old transport shutdown error (expected during reconnect)");
             let _ = &e;
         }
 
-        // 2. Establish and fully initialize a replacement connection before we
-        //    swap it into self. That way, a reconnect-init failure does not
-        //    leave self holding a partially initialized replacement transport.
+        // 2. Establish and initialize a replacement connection before swapping
+        //    so any failure leaves `self` cleanly Closed.
         let mut new_conn = Self::connect(&self.config).await?;
-        new_conn.rebuild_reconnect_init_sql(&session_state).await?;
+        if let Some(init_sql) = saved_state.reconnect_init_sql() {
+            new_conn.session_state.set_reconnect_init_sql(init_sql);
+        }
+        new_conn.rebuild_reconnect_init_sql(&saved_state).await?;
         if self.config.get_reconnect().rebuild_session {
-            new_conn.rebuild_session(&session_state).await?;
+            new_conn.rebuild_session(&saved_state).await?;
         }
 
-        // 3. Replace our internals with the new connection's using swap
-        //    (Connection implements Drop, so we can't move fields out)
+        // 3. Swap internals into self (Connection implements Drop).
+        self.connection_id = new_conn.connection_id;
         std::mem::swap(&mut self.transport, &mut new_conn.transport);
         std::mem::swap(&mut self.codec, &mut new_conn.codec);
         std::mem::swap(&mut self.server_params, &mut new_conn.server_params);
+        std::mem::swap(&mut self.session_state, &mut new_conn.session_state);
         self.transaction_status = new_conn.transaction_status;
         self.notification_queue.clear();
+        self.pending_close_portals.clear();
+        let _ = self.statement_cache.clear();
         self.state = new_conn.state;
         self.health.reset_after_reconnect();
         self.needs_recovery = false;
-
-        // new_conn will be dropped here, cleaning up the old transport
+        self.needs_rollback = false;
 
         #[cfg(feature = "tracing")]
         tracing::info!(
@@ -526,17 +762,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Rebuild session state after reconnection.
-    ///
-    /// This re-LISTENs on channels and re-SETs custom GUC parameters.
-    /// Errors during rebuild are logged but not propagated — partial rebuild
-    /// is acceptable.
+    /// Rebuild session state after reconnection (re-LISTEN and re-SET GUCs).
     async fn rebuild_session(
         &mut self,
         state: &crate::reconnect::session::SessionState,
     ) -> crate::error::Result<()> {
-        // Re-prepare statements (lazily — just clear tracking, the statement
-        // cache will re-prepare on next use)
         #[cfg(feature = "tracing")]
         if !state.prepared_statements().is_empty() {
             tracing::debug!(
@@ -558,15 +788,20 @@ impl Connection {
                 Err(e) => {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(target: TARGET_RECONNECT, channel = %channel, error = %e, "Failed to re-LISTEN on channel after reconnect");
-                    let _ = &e; // suppress unused warning when tracing is disabled
+                    let _ = &e;
                 }
             }
         }
 
         // Re-SET custom GUC parameters
         for (key, value) in state.custom_gucs() {
-            let sql = Self::build_set_param_sql(key, value);
-            match self.execute(&sql).await {
+            match self
+                .execute_params(
+                    "SELECT set_config($1, $2, false)",
+                    &[&key.as_str(), &value.as_str()],
+                )
+                .await
+            {
                 Ok(_) => {
                     #[cfg(feature = "tracing")]
                     tracing::debug!(target: TARGET_RECONNECT, key = %key, "Re-SET GUC parameter after reconnect");
@@ -575,7 +810,7 @@ impl Connection {
                 Err(e) => {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(target: TARGET_RECONNECT, key = %key, error = %e, "Failed to re-SET GUC parameter after reconnect");
-                    let _ = &e; // suppress unused warning when tracing is disabled
+                    let _ = &e;
                 }
             }
         }
@@ -584,20 +819,6 @@ impl Connection {
     }
 
     /// Execute an operation with automatic reconnection and retry.
-    ///
-    /// This is the primary resilience method. It:
-    /// 1. Executes the operation
-    /// 2. If the connection is broken, attempts to reconnect and retry
-    /// 3. If the error is transient (serialization failure, deadlock), retries
-    /// 4. Respects the configured retry policy (max attempts, backoff)
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let result = conn.with_retry(|conn| {
-    ///     conn.query_params("SELECT * FROM users WHERE id = $1", &[&user_id])
-    /// }).await?;
-    /// ```
     #[must_use = "retry errors should be checked"]
     pub async fn with_retry<T, F, Fut>(&mut self, f: F) -> crate::error::Result<T>
     where
@@ -605,24 +826,17 @@ impl Connection {
         Fut: std::future::Future<Output = crate::error::Result<T>>,
     {
         let config = self.config.get_reconnect().clone();
-        let max_attempts = if config.enabled {
-            config.max_attempts.max(1)
-        } else {
-            1 // no retry if reconnection is disabled
-        };
-
-        let mut attempt = 0;
+        let max_attempts = config.max_attempts.max(1);
+        let mut attempt = 0u32;
 
         loop {
             attempt += 1;
 
-            // Execute the operation
             match f(self).await {
                 Ok(result) => {
                     self.health.mark_alive();
-                    self.session_state.set_in_transaction(
-                        self.transaction_status != crate::protocol::TransactionStatus::Idle,
-                    );
+                    self.session_state
+                        .set_in_transaction(self.transaction_status != TransactionStatus::Idle);
                     return Ok(result);
                 }
                 Err(err) => {
@@ -630,11 +844,9 @@ impl Connection {
 
                     match class {
                         crate::reconnect::classify::ErrorClass::Permanent => {
-                            // Permanent error — no retry
                             return Err(err);
                         }
                         crate::reconnect::classify::ErrorClass::Transient => {
-                            // Transient error — retry if attempts remain
                             if attempt >= max_attempts {
                                 #[cfg(feature = "tracing")]
                                 tracing::warn!(
@@ -646,7 +858,15 @@ impl Connection {
                                 return Err(err);
                             }
 
-                            let delay = config.delay_for_attempt(attempt);
+                            // If the failed query left an aborted transaction, roll back before retrying.
+                            if self.transaction_status == TransactionStatus::Failed {
+                                if let Err(rb_err) = self.rollback_internal().await {
+                                    self.mark_broken_if_needed(&rb_err);
+                                    return Err(err);
+                                }
+                            }
+
+                            let delay = config.delay_for_attempt_jittered(attempt);
                             #[cfg(feature = "tracing")]
                             tracing::debug!(
                                 target: TARGET_RECONNECT,
@@ -658,15 +878,17 @@ impl Connection {
                             continue;
                         }
                         crate::reconnect::classify::ErrorClass::Broken => {
-                            // Broken connection — reconnect and retry if enabled
+                            self.health.mark_broken();
+                            self.state = ConnectionState::Closed;
+
                             if !config.enabled {
-                                self.health.mark_broken();
                                 return Err(err);
                             }
 
-                            // Check if reconnection is safe
-                            if !config.allow_mid_transaction && self.session_state.in_transaction()
-                            {
+                            // Check actual transaction status (not just cached session_state).
+                            let in_transaction = self.transaction_status != TransactionStatus::Idle
+                                || self.session_state.in_transaction();
+                            if !config.allow_mid_transaction && in_transaction {
                                 #[cfg(feature = "tracing")]
                                 tracing::error!(
                                     target: TARGET_RECONNECT,
@@ -674,51 +896,59 @@ impl Connection {
                                      Reconnection is disabled for mid-transaction failures \
                                      (set allow_mid_transaction=true to override)."
                                 );
-                                self.health.mark_broken();
                                 return Err(err);
                             }
 
-                            if attempt >= max_attempts {
+                            // Retry reconnecting while attempts remain.
+                            let mut reconnected = false;
+                            while attempt < max_attempts {
+                                if let Some(ref callback) = config.on_before_reconnect {
+                                    callback(attempt, &err);
+                                }
+
+                                let delay = config.delay_for_attempt_jittered(attempt);
                                 #[cfg(feature = "tracing")]
-                                tracing::warn!(
+                                tracing::debug!(
                                     target: TARGET_RECONNECT,
                                     attempt = attempt,
-                                    max_attempts = max_attempts,
-                                    "Connection broken: max reconnection attempts reached"
+                                    delay_ms = delay.as_millis(),
+                                    "Connection broken: reconnecting after backoff"
                                 );
-                                return Err(err);
-                            }
+                                reconnect_sleep(delay).await;
 
-                            // Invoke callback
-                            if let Some(ref callback) = config.on_before_reconnect {
-                                callback(attempt, &err);
-                            }
-
-                            // Reconnect
-                            let delay = config.delay_for_attempt(attempt);
-                            #[cfg(feature = "tracing")]
-                            tracing::debug!(
-                                target: TARGET_RECONNECT,
-                                attempt = attempt,
-                                delay_ms = delay.as_millis(),
-                                "Connection broken: reconnecting after backoff"
-                            );
-                            reconnect_sleep(delay).await;
-
-                            match self.reconnect().await {
-                                Ok(()) => continue, // retry the operation
-                                Err(reconnect_err) => {
-                                    #[cfg(feature = "tracing")]
-                                    tracing::error!(
-                                        target: TARGET_RECONNECT,
-                                        error = %reconnect_err,
-                                        "Reconnection failed"
-                                    );
-                                    let _ = &reconnect_err; // suppress unused warning when tracing is disabled
-                                                            // Return the original error, not the reconnection error
-                                    return Err(err);
+                                match self.reconnect().await {
+                                    Ok(()) => {
+                                        reconnected = true;
+                                        break;
+                                    }
+                                    Err(reconnect_err) => {
+                                        #[cfg(feature = "tracing")]
+                                        tracing::error!(
+                                            target: TARGET_RECONNECT,
+                                            attempt = attempt,
+                                            error = %reconnect_err,
+                                            "Reconnection attempt failed"
+                                        );
+                                        if !reconnect_err.is_connect_retryable() {
+                                            return Err(err);
+                                        }
+                                        attempt += 1;
+                                    }
                                 }
                             }
+
+                            if reconnected {
+                                continue;
+                            }
+
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!(
+                                target: TARGET_RECONNECT,
+                                attempt = attempt,
+                                max_attempts = max_attempts,
+                                "Connection broken: max reconnection attempts reached"
+                            );
+                            return Err(err);
                         }
                     }
                 }
@@ -727,22 +957,21 @@ impl Connection {
     }
 
     /// Ensure the connection is alive before use.
-    ///
-    /// If the connection is stale (hasn't been used recently), ping it
-    /// to verify it's still alive. If it's broken, attempt reconnection
-    /// if configured.
     #[must_use = "health check errors should be checked"]
     pub async fn ensure_alive(&mut self) -> crate::error::Result<()> {
-        if !self.health.is_alive() {
-            // Connection is known to be broken
+        if !self.is_alive() {
             #[cfg(feature = "tracing")]
             tracing::warn!(target: TARGET_RECONNECT, "Connection is known to be broken");
-            if self.config.get_reconnect().enabled {
+            let in_tx = self.transaction_status != TransactionStatus::Idle
+                || self.session_state.in_transaction();
+            if self.config.get_reconnect().enabled
+                && (self.config.get_reconnect().allow_mid_transaction || !in_tx)
+            {
                 self.reconnect().await?;
+                return Ok(());
             } else {
                 return Err(crate::error::PgError::ConnectionClosed);
             }
-            return Ok(());
         }
 
         if self.is_stale(self.config.get_stale().stale_threshold)
@@ -755,9 +984,13 @@ impl Connection {
                 Err(e) => {
                     #[cfg(feature = "tracing")]
                     tracing::debug!(target: TARGET_RECONNECT, error = %e, "Stale connection ping failed");
-                    self.health.mark_broken();
+                    self.mark_broken_if_needed(&e);
 
-                    if self.config.get_reconnect().enabled {
+                    let in_tx = self.transaction_status != TransactionStatus::Idle
+                        || self.session_state.in_transaction();
+                    if self.config.get_reconnect().enabled
+                        && (self.config.get_reconnect().allow_mid_transaction || !in_tx)
+                    {
                         self.reconnect().await?;
                     } else {
                         return Err(e);
@@ -774,7 +1007,12 @@ impl Connection {
             handler(notice);
         } else {
             #[cfg(feature = "tracing")]
-            tracing::warn!(severity = %notice.severity(), code = %notice.code(), message = %notice.message(), "server notice");
+            tracing::warn!(
+                severity = %notice.severity(),
+                code = %notice.code(),
+                message = %notice.message(),
+                "server notice"
+            );
         }
     }
 
@@ -783,13 +1021,10 @@ impl Connection {
     // =======================================================================
 
     /// Gracefully closes the connection.
-    ///
-    /// Sends a `Terminate` message (`X`) to the server and shuts down the
-    /// underlying transport. After closing, the connection cannot be used for
-    /// further operations.
     #[must_use = "close errors should be checked"]
     pub async fn close(&mut self) -> Result<()> {
         if self.state.is_closed() {
+            self.health.mark_broken();
             return Ok(());
         }
 
@@ -807,6 +1042,7 @@ impl Connection {
         let _ = self.transport.shutdown().await;
 
         self.state = ConnectionState::Closed;
+        self.health.mark_broken();
 
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_CONNECTION, "Connection closed");
@@ -815,28 +1051,21 @@ impl Connection {
     }
 
     /// Force-close the connection without sending a Terminate message.
-    ///
-    /// This is useful when the connection is already known to be broken.
     pub async fn abort(&mut self) {
         self.state = ConnectionState::Closed;
+        self.health.mark_broken();
         let _ = self.transport.shutdown().await;
     }
 
     /// Internal: read messages until `ReadyForQuery`, discarding everything else.
-    ///
-    /// Used after errors to resync the protocol state or to drain the response
-    /// stream after a query.
     pub(crate) async fn read_until_ready(&mut self) -> Result<()> {
         loop {
-            let msg = self.codec.read_message(&mut self.transport).await?;
+            let msg = self.read_msg().await?;
             match msg {
                 BackendMessage::ReadyForQuery(body) => {
-                    self.transaction_status = TransactionStatus::from_u8(body.status())
+                    let status = TransactionStatus::from_u8(body.status())
                         .unwrap_or(TransactionStatus::Idle);
-                    self.session_state.set_in_transaction(
-                        self.transaction_status != crate::protocol::TransactionStatus::Idle,
-                    );
-                    self.state = ConnectionState::Idle;
+                    self.on_ready_for_query(status);
                     return Ok(());
                 }
                 BackendMessage::ParameterStatus(body) => {
@@ -858,7 +1087,7 @@ impl Connection {
                         payload_len = payload.len(),
                         "Received notification"
                     );
-                    self.notification_queue.push_back(Notification {
+                    self.push_notification(Notification {
                         process_id,
                         channel,
                         payload,
@@ -875,17 +1104,6 @@ impl Connection {
     }
 
     /// Internal: handle asynchronous messages that can arrive at any time.
-    ///
-    /// PostgreSQL can send `NotificationResponse`, `NoticeResponse`, and
-    /// `ParameterStatus` messages asynchronously, interleaved with query
-    /// results. This method handles those messages and returns `true` if
-    /// the message was consumed (the caller should read the next message).
-    /// Returns `false` if the message is a synchronous response that the
-    /// caller should handle itself.
-    ///
-    /// Every message-reading loop in the library should call this method
-    /// for each message before processing it, to ensure no notifications
-    /// are lost.
     pub(crate) fn handle_async_message(&mut self, msg: &BackendMessage) -> bool {
         match msg {
             BackendMessage::NotificationResponse(body) => {
@@ -907,7 +1125,7 @@ impl Connection {
                     payload = %payload,
                     "Received notification (with payload)"
                 );
-                self.notification_queue.push_back(Notification {
+                self.push_notification(Notification {
                     process_id,
                     channel,
                     payload,
@@ -936,23 +1154,18 @@ impl Connection {
     /// state does not permit the transition.
     pub(crate) fn transition(&mut self, new_state: ConnectionState) -> Result<()> {
         match (self.state, new_state) {
-            // Any → Closed is always allowed (error recovery).
             (_, ConnectionState::Closed) => {}
-            // Idle → active states.
             (ConnectionState::Idle, ConnectionState::ActiveSimpleQuery)
             | (ConnectionState::Idle, ConnectionState::ActiveExtendedQuery)
             | (ConnectionState::Idle, ConnectionState::CopyIn)
             | (ConnectionState::Idle, ConnectionState::CopyOut)
             | (ConnectionState::Idle, ConnectionState::Streaming) => {}
-            // Active → Idle (completion).
             (ConnectionState::ActiveSimpleQuery, ConnectionState::Idle)
             | (ConnectionState::ActiveExtendedQuery, ConnectionState::Idle)
             | (ConnectionState::CopyIn, ConnectionState::Idle)
             | (ConnectionState::CopyOut, ConnectionState::Idle)
             | (ConnectionState::Streaming, ConnectionState::Idle) => {}
-            // Idle → Closing.
             (ConnectionState::Idle, ConnectionState::Closing) => {}
-            // Any other transition is invalid.
             (old, new) => {
                 return Err(PgError::InvalidState(format!(
                     "invalid state transition from {old:?} to {new:?}"
@@ -968,68 +1181,36 @@ impl Connection {
     // =======================================================================
 
     /// Best-effort synchronous cancellation of a COPY IN operation.
-    ///
-    /// This is called from `CopyIn::drop()` when the `CopyIn` was not
-    /// properly finished or cancelled. It encodes a `CopyFail` message
-    /// and attempts a blocking write + flush on the underlying transport.
-    ///
-    /// **Limitations:**
-    /// - On WASI targets (async-only I/O), this is a no-op because we
-    ///   cannot perform I/O in a synchronous `Drop` context.
-    /// - On native targets with `NativeTcpTransport`, this will attempt
-    ///   a blocking write of the `CopyFail` message followed by a drain
-    ///   of the server's response.
-    /// - If the write fails (e.g., broken pipe), the error is silently
-    ///   ignored — the connection is already in a bad state.
     pub(crate) fn cancel_copy_in_sync(&mut self, reason: &str) {
-        // Encode CopyFail message using the Codec
         let copy_fail = FrontendMessage::CopyFail {
             message: reason.to_string(),
         };
         if self.codec.encode_to_buffer(&copy_fail).is_err() {
             self.state = ConnectionState::Closed;
+            self.health.mark_broken();
             return;
         }
-        // Clone the buffer data to avoid borrow conflict with try_sync_write_and_flush
         let data = self.codec.write_buffer().to_vec();
 
-        // Attempt to write and flush synchronously
-        let written = self.try_sync_write_and_flush(&data);
-
-        if written {
-            // Try to drain the server's response (ErrorResponse + ReadyForQuery)
-            // so the connection might be recoverable
-            self.try_sync_drain_until_ready();
+        if self.try_sync_write_and_flush(&data) && self.try_sync_drain_until_ready() {
             self.state = ConnectionState::Idle;
         } else {
-            // Could not send CopyFail — connection is broken
             self.state = ConnectionState::Closed;
+            self.health.mark_broken();
         }
     }
 
     /// Best-effort synchronous drain of a COPY OUT operation.
-    ///
-    /// This is called from `CopyOut::drop()` when there is unread COPY
-    /// data. It attempts to read and discard data until `ReadyForQuery`
-    /// so the connection can be reused.
-    ///
-    /// **Limitations:**
-    /// - On WASI targets (async-only I/O), this is a no-op.
-    /// - On native targets, this performs blocking reads.
-    /// - If the read fails, the connection is marked as `Closed`.
     pub(crate) fn drain_copy_out_sync(&mut self) {
         if self.try_sync_drain_until_ready() {
             self.state = ConnectionState::Idle;
         } else {
             self.state = ConnectionState::Closed;
+            self.health.mark_broken();
         }
     }
 
-    /// Attempt a synchronous write + flush on the underlying transport.
-    ///
-    /// Returns `true` if the write succeeded, `false` otherwise.
-    /// This only works for `NativeTcpTransport`; for WASI it's a no-op.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+    #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
     fn try_sync_write_and_flush(&mut self, data: &[u8]) -> bool {
         use std::io::Write;
 
@@ -1038,16 +1219,7 @@ impl Connection {
                 let inner = buffered.inner_mut();
                 match inner {
                     ClientTransport::Native(ref mut tcp) => {
-                        // First, try to flush any data that the BufferedTransport
-                        // may have buffered. We can't call async flush, so we
-                        // write directly to the TcpStream.
-                        //
-                        // Note: This bypasses the BufferedTransport's buffer,
-                        // which means any previously buffered data may be lost.
-                        // This is acceptable because we're in an error recovery
-                        // path and the connection state is already compromised.
-                        if let Err(e) = tcp.stream.write_all(data) {
-                            let _ = &e;
+                        if tcp.stream.write_all(data).is_err() {
                             false
                         } else {
                             tcp.stream.flush().is_ok()
@@ -1056,30 +1228,23 @@ impl Connection {
                     _ => false,
                 }
             }
-            PgTransport::Tls(_) => {
-                // TLS transport doesn't support easy sync I/O
-                false
-            }
+            #[cfg(feature = "tls")]
+            PgTransport::Tls(_) => false,
         }
     }
 
-    /// Attempt a synchronous write + flush — WASI no-op.
-    #[cfg(target_arch = "wasm32")]
-    fn try_sync_write_and_flush(&mut self, _data: &[u8]) -> bool {
-        // WASI I/O is async-only; cannot perform I/O in Drop
-        false
-    }
-
-    /// Attempt a synchronous write + flush — fallback no-op when no native transport.
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "test-native")))]
+    #[cfg(target_os = "wasi")]
     fn try_sync_write_and_flush(&mut self, _data: &[u8]) -> bool {
         false
     }
 
-    /// Attempt to synchronously read and discard messages until ReadyForQuery.
-    ///
-    /// Returns `true` if `ReadyForQuery` was received, `false` otherwise.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "test-native"))]
+    #[cfg(all(not(target_os = "wasi"), not(feature = "test-native")))]
+    fn try_sync_write_and_flush(&mut self, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Attempt to synchronously read and parse framed messages until `ReadyForQuery`.
+    #[cfg(all(not(target_os = "wasi"), feature = "test-native"))]
     fn try_sync_drain_until_ready(&mut self) -> bool {
         use std::io::Read;
 
@@ -1088,86 +1253,91 @@ impl Connection {
                 let inner = buffered.inner_mut();
                 match inner {
                     ClientTransport::Native(ref mut tcp) => {
-                        // Read in a loop looking for ReadyForQuery ('Z')
-                        let mut buf = [0u8; 4096];
-                        let mut scan_buf: Vec<u8> = Vec::new();
+                        let mut msg_buf = crate::protocol::MessageBuffer::with_max_buffered_bytes(
+                            self.config.get_max_message_size(),
+                        );
+                        let mut tmp = [0u8; 4096];
+                        let mut total_read = 0usize;
 
                         loop {
-                            // Check if we already have ReadyForQuery in scan_buf
-                            // ReadyForQuery: 'Z' (1 byte) + length (4 bytes, big-endian) + status (1 byte)
-                            // Length should be 5 (includes the length field itself)
-                            if let Some(pos) = scan_buf.iter().position(|&b| b == b'Z') {
-                                // Need at least 6 bytes: 'Z' + 4-byte length + 1-byte status
-                                if scan_buf.len() >= pos + 6 {
-                                    let len = i32::from_be_bytes([
-                                        scan_buf[pos + 1],
-                                        scan_buf[pos + 2],
-                                        scan_buf[pos + 3],
-                                        scan_buf[pos + 4],
-                                    ]);
-                                    if len == 5 {
-                                        // Validate status byte is a known transaction status
-                                        let status = scan_buf[pos + 5];
-                                        if status == b'I' || status == b'T' || status == b'E' {
-                                            return true;
-                                        }
-                                    }
+                            match msg_buf.next_message() {
+                                Ok(Some(BackendMessage::ReadyForQuery(body))) => {
+                                    let status = TransactionStatus::from_u8(body.status())
+                                        .unwrap_or(TransactionStatus::Idle);
+                                    self.on_ready_for_query(status);
+                                    return true;
                                 }
-                            }
-
-                            match tcp.stream.read(&mut buf) {
-                                Ok(0) => return false, // EOF
-                                Ok(n) => scan_buf.extend_from_slice(&buf[..n]),
+                                Ok(Some(_)) => continue,
+                                Ok(None) => {}
                                 Err(_) => return false,
                             }
 
-                            // Safety limit: don't read more than 10MB
-                            if scan_buf.len() > 10 * 1024 * 1024 {
+                            if total_read > 10 * 1024 * 1024 {
                                 return false;
+                            }
+
+                            match tcp.stream.read(&mut tmp) {
+                                Ok(0) => return false,
+                                Ok(n) => {
+                                    total_read += n;
+                                    if msg_buf.try_extend(&tmp[..n]).is_err() {
+                                        return false;
+                                    }
+                                }
+                                Err(_) => return false,
                             }
                         }
                     }
                     _ => false,
                 }
             }
+            #[cfg(feature = "tls")]
             PgTransport::Tls(_) => false,
         }
     }
 
-    /// Attempt to synchronously drain — WASI no-op.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_os = "wasi")]
     fn try_sync_drain_until_ready(&mut self) -> bool {
         false
     }
 
-    /// Attempt to synchronously drain — fallback no-op.
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "test-native")))]
+    #[cfg(all(not(target_os = "wasi"), not(feature = "test-native")))]
     fn try_sync_drain_until_ready(&mut self) -> bool {
         false
+    }
+
+    /// Test helper: construct a `Connection` backed by a `MockTransport`.
+    #[cfg(test)]
+    pub(crate) fn from_mock_data(read_data: Vec<u8>) -> Self {
+        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
+            crate::transport::MockTransport::new(read_data),
+        )));
+        Self {
+            connection_id: next_connection_id(),
+            transport,
+            codec: auth::Codec::new(),
+            server_params: ServerParams::default(),
+            state: ConnectionState::Idle,
+            config: Config::new(),
+            transaction_status: TransactionStatus::Idle,
+            notification_queue: VecDeque::new(),
+            notice_handler: None,
+            needs_recovery: false,
+            needs_rollback: false,
+            pending_close_portals: Vec::new(),
+            statement_cache: StatementCache::new(DEFAULT_STATEMENT_CACHE_CAPACITY),
+            health: crate::reconnect::session::ConnectionHealth::new(),
+            session_state: crate::reconnect::session::SessionState::new(),
+        }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // We cannot perform async I/O in Drop, so we cannot send a
-        // PostgreSQL Terminate message. However, we CAN shut down the
-        // underlying TCP socket synchronously, which sends a FIN to the
-        // server and ensures the connection is properly cleaned up.
-        //
-        // Without this, connections that are dropped without calling
-        // `conn.close().await` would leak until the OS reclaims them or
-        // the server times out, causing accumulation and potential lock
-        // contention in long-running test suites.
-        //
-        // The transport's own Drop impl handles the actual socket
-        // shutdown (WasiTcpTransport calls socket.shutdown(),
-        // NativeTcpTransport calls stream.shutdown()). Here we just
-        // ensure the state is marked Closed so the transport is dropped.
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_CONNECTION, state = ?self.state, "Connection dropped; transport Drop will close socket");
         self.state = ConnectionState::Closed;
-        // The transport field is dropped here, triggering its Drop impl
-        // which performs the actual socket shutdown.
+        self.health.mark_broken();
     }
 }
 
@@ -1175,19 +1345,20 @@ impl Drop for Connection {
 // Platform-specific transport construction
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_os = "wasi")]
 async fn build_pg_transport(config: &Config) -> Result<PgTransport<ClientTransport>> {
-    let tcp = crate::transport::connect_with_timeout(
+    let tcp = crate::transport::connect_with_options(
         config.get_host(),
         config.get_port(),
         config.get_connect_timeout(),
+        config.get_keepalive(),
     )
     .await
     .map_err(PgError::Transport)?;
     apply_tls(ClientTransport::Wasi(tcp), config).await
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+#[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
 async fn build_pg_transport(config: &Config) -> Result<PgTransport<ClientTransport>> {
     let tcp = crate::transport::connect_with_timeout(
         config.get_host(),
@@ -1200,7 +1371,7 @@ async fn build_pg_transport(config: &Config) -> Result<PgTransport<ClientTranspo
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_os = "wasi"),
     not(feature = "tokio-transport"),
     feature = "test-native"
 ))]
@@ -1215,7 +1386,7 @@ async fn build_pg_transport(config: &Config) -> Result<PgTransport<ClientTranspo
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_os = "wasi"),
     not(feature = "tokio-transport"),
     not(feature = "test-native")
 ))]
@@ -1230,12 +1401,21 @@ async fn apply_tls(tcp: ClientTransport, config: &Config) -> Result<PgTransport<
     if matches!(config.get_ssl_mode(), SslMode::Disable) {
         Ok(PgTransport::Plain(BufferedTransport::new(tcp)))
     } else {
-        let tls_config = TlsConfig {
-            mode: config.get_ssl_mode(),
-            server_name: config.get_host().into(),
-            accept_invalid_certs: config.get_accept_invalid_certs(),
-            ..Default::default()
-        };
+        let mut tls_config = TlsConfig::new(config.get_ssl_mode(), config.get_host())
+            .accept_invalid_certs(config.get_accept_invalid_certs());
+        if let Some(ca) = config.get_ca_cert() {
+            tls_config = tls_config.ca_cert(ca.to_vec());
+        }
+        if let Some(cert) = config.get_client_cert() {
+            tls_config = tls_config.client_cert(cert.to_vec());
+        }
+        if let Some(key) = config.get_client_key() {
+            tls_config = tls_config.client_key(key.to_vec());
+        }
+        #[cfg(feature = "tls")]
+        if let Some(provider) = config.get_crypto_provider() {
+            tls_config = tls_config.crypto_provider(std::sync::Arc::clone(provider));
+        }
         crate::transport::negotiate_tls(tcp, &tls_config)
             .await
             .map_err(PgError::Transport)
@@ -1267,36 +1447,21 @@ async fn reconnect_sleep(duration: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::MockTransport;
 
-    /// Compile-time assertion that `Connection` is `Send` on WASI.
-    /// This verifies that the WASI transport remains `Send`.
+    /// Compile-time assertion that `Connection` and `Connection::connect()` are `Send`.
     #[test]
-    #[cfg(target_arch = "wasm32")]
-    fn connection_is_send() {
+    fn connection_and_connect_future_are_send() {
         fn assert_send<T: Send>() {}
+        fn assert_future_send<F: std::future::Future + Send>(_: F) {}
         assert_send::<Connection>();
+        let cfg = Config::new();
+        // Verify Connection::connect() future is Send (would fail if tracing span.enter() were held across .await).
+        let _check = || assert_future_send(Connection::connect(&cfg));
     }
 
     #[test]
     fn test_connection_state_transitions() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let mut conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
+        let mut conn = Connection::from_mock_data(vec![]);
 
         assert!(conn.is_idle());
         assert!(!conn.is_closed());
@@ -1316,114 +1481,49 @@ mod tests {
 
     #[test]
     fn test_invalid_state_transition() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let mut conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::ActiveSimpleQuery,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.state = ConnectionState::ActiveSimpleQuery;
 
         assert!(conn.transition(ConnectionState::Streaming).is_err());
     }
 
     #[test]
     fn test_is_healthy_idle() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
+        let conn = Connection::from_mock_data(vec![]);
         assert!(conn.is_healthy());
     }
 
     #[test]
     fn test_is_healthy_closed() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Closed,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.state = ConnectionState::Closed;
         assert!(!conn.is_healthy());
     }
 
     #[test]
     fn test_is_healthy_failed_transaction() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Failed,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.transaction_status = TransactionStatus::Failed;
         assert!(!conn.is_healthy());
     }
 
     #[test]
     fn test_is_healthy_in_transaction() {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(vec![]),
-        )));
-        let conn = Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::InTransaction,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        };
-        // InTransaction is still healthy (just busy)
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.transaction_status = TransactionStatus::InTransaction;
+        // InTransaction is still healthy (just busy), though NOT clean for pool return
         assert!(conn.is_healthy());
+        assert!(!conn.is_clean_for_pool());
+    }
+
+    #[test]
+    fn test_is_healthy_false_when_needs_recovery_or_rollback() {
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.needs_recovery = true;
+        assert!(!conn.is_healthy());
+        conn.needs_recovery = false;
+        conn.needs_rollback = true;
+        assert!(!conn.is_healthy());
     }
 
     fn build_command_complete_msg(tag: &str) -> Vec<u8> {
@@ -1442,12 +1542,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_set_param_sql_quotes_and_escapes() {
-        let sql = Connection::build_set_param_sql("time\"zone", "O'Reilly\\UTC");
-        assert_eq!(sql, "SET \"time\"\"zone\" = 'O''Reilly\\\\UTC'");
-    }
-
-    #[test]
     fn test_build_listen_and_unlisten_sql_quote_identifier() {
         assert_eq!(
             Connection::build_listen_sql("chan\"nel"),
@@ -1459,40 +1553,45 @@ mod tests {
         );
     }
 
-    fn make_connection(read_data: Vec<u8>) -> Connection {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(read_data),
-        )));
-        Connection {
-            transport,
-            codec: auth::Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        }
-    }
-
     #[tokio::test]
-    async fn test_set_param() {
-        // Build mock response for SET command
+    async fn test_set_param_uses_parameterized_set_config_preserving_backslashes() {
+        // Extended query response for `SELECT set_config($1, $2, false)`
         let mut data = Vec::new();
-        data.extend_from_slice(&build_command_complete_msg("SET"));
+        data.extend_from_slice(&[b'1', 0, 0, 0, 4]); // ParseComplete
+        data.extend_from_slice(&[b'2', 0, 0, 0, 4]); // BindComplete
+        data.extend_from_slice(&build_command_complete_msg("SELECT 1"));
         data.extend_from_slice(&build_ready_for_query(b'I'));
 
-        let mut conn = make_connection(data);
-        assert!(conn.session_state.custom_gucs().get("timezone").is_none());
-        conn.set_param("timezone", "UTC").await.unwrap();
+        let mut conn = Connection::from_mock_data(data);
+        assert!(conn.session_state.custom_gucs().get("my.path").is_none());
+        conn.set_param("my.path", r"a\b'c").await.unwrap();
         assert_eq!(
-            conn.session_state.custom_gucs().get("timezone"),
-            Some(&"UTC".to_string())
+            conn.session_state.custom_gucs().get("my.path"),
+            Some(&r"a\b'c".to_string())
         );
+
+        // Verify the Bind message carried the literal `a\b'c` without doubling `\`
+        #[allow(irrefutable_let_patterns)]
+        if let PgTransport::Plain(ref buffered) = conn.transport {
+            #[allow(irrefutable_let_patterns)]
+            if let ClientTransport::Mock(ref mock) = buffered.inner() {
+                let written = mock.written();
+                assert!(
+                    written
+                        .windows(b"set_config($1, $2, false)".len())
+                        .any(|w| w == b"set_config($1, $2, false)"),
+                    "set_param must use parameterized set_config($1, $2, false)"
+                );
+                assert!(
+                    written.windows(b"a\\b'c".len()).any(|w| w == b"a\\b'c"),
+                    "backslash value must be transmitted verbatim"
+                );
+                assert!(
+                    !written.windows(b"a\\\\b".len()).any(|w| w == b"a\\\\b"),
+                    "backslash must not be doubled"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1503,7 +1602,7 @@ mod tests {
         data.extend_from_slice(&build_command_complete_msg("DISCARD ALL"));
         data.extend_from_slice(&build_ready_for_query(b'I'));
 
-        let mut conn = make_connection(data);
+        let mut conn = Connection::from_mock_data(data);
         conn.transaction_status = TransactionStatus::Failed;
         conn.session_state.track_prepare("stmt1", "SELECT 1");
         conn.session_state.track_listen("events");
@@ -1526,7 +1625,7 @@ mod tests {
 
     #[test]
     fn test_reconnect_init_sql_accessors() {
-        let mut conn = make_connection(vec![]);
+        let mut conn = Connection::from_mock_data(vec![]);
         assert_eq!(conn.reconnect_init_sql(), None);
 
         conn.set_reconnect_init_sql("SET timezone = 'UTC'");
@@ -1539,5 +1638,30 @@ mod tests {
         conn.clear_reconnect_init_sql();
         assert_eq!(conn.reconnect_init_sql(), None);
         assert_eq!(conn.session_state.reconnect_init_sql(), None);
+    }
+
+    #[test]
+    fn test_notification_queue_is_bounded() {
+        let mut conn = Connection::from_mock_data(vec![]);
+        conn.config = Config::new().max_notification_queue(2);
+        conn.push_notification(Notification {
+            process_id: 1,
+            channel: "c".into(),
+            payload: "1".into(),
+        });
+        conn.push_notification(Notification {
+            process_id: 2,
+            channel: "c".into(),
+            payload: "2".into(),
+        });
+        conn.push_notification(Notification {
+            process_id: 3,
+            channel: "c".into(),
+            payload: "3".into(),
+        });
+        let drained = conn.drain_notifications();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].payload, "2");
+        assert_eq!(drained[1].payload, "3");
     }
 }

@@ -263,15 +263,12 @@ pub const INDEX_CORRUPTED: &str = "XX002";
 // Helper functions
 // ===========================================================================
 
-/// Returns the 2-character class prefix of a SQLSTATE code.
+/// Returns the 2-character ASCII class prefix of a SQLSTATE code.
 ///
-/// Returns an empty string if the code is shorter than 2 characters.
+/// Returns an empty string if the code is shorter than 2 bytes or does not
+/// start with a valid 2-byte UTF-8 boundary.
 pub fn class_of(code: &str) -> &str {
-    if code.len() >= 2 {
-        &code[..2]
-    } else {
-        ""
-    }
+    code.get(..2).unwrap_or("")
 }
 
 /// Returns `true` if the given SQLSTATE code belongs to the specified class.
@@ -294,6 +291,9 @@ mod tests {
         assert_eq!(class_of("08006"), "08");
         assert_eq!(class_of("5"), "");
         assert_eq!(class_of(""), "");
+        // Must not panic on multi-byte UTF-8 input.
+        assert_eq!(class_of("🎉"), "");
+        assert_eq!(class_of("€abc"), "");
     }
 
     #[test]

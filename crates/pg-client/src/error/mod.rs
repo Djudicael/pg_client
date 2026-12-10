@@ -50,31 +50,10 @@ impl std::error::Error for PoolErrorVariant {}
 // ---------------------------------------------------------------------------
 
 /// The main error type for the PostgreSQL client.
-///
-/// This enum distinguishes between different error categories:
-///
-/// - **Server errors** — PostgreSQL returned an `ErrorResponse` message with
-///   structured fields (SQLSTATE code, severity, detail, hint, etc.).
-/// - **Transport errors** — Network-level failures (connection refused, timeout,
-///   TLS handshake failure, etc.).
-/// - **Protocol errors** — Wire protocol violations (unexpected message, bad encoding).
-/// - **Authentication errors** — Failed authentication (wrong password, unsupported method).
-/// - **Type conversion errors** — Failed conversion between Rust and PostgreSQL types.
-/// - **Configuration errors** — Invalid connection string or parameters.
-/// - **Connection state errors** — Connection closed, wrong state for operation.
-/// - **Column/row errors** — Column not found, index out of bounds, unexpected NULL.
-/// - **Timeout** — Operation timed out.
-/// - **Pool errors** — Connection pool exhaustion or management errors.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PgError {
     /// Error returned by the PostgreSQL server (ErrorResponse).
-    ///
-    /// Contains all fields from the ErrorResponse message: severity, SQLSTATE
-    /// code, message, detail, hint, position, constraint, etc.
-    ///
-    /// Boxed to reduce the overall size of the enum since `PgServerError`
-    /// contains many `String` and `Option` fields.
     Server(Box<PgServerError>),
 
     /// Wire protocol violation.
@@ -232,11 +211,16 @@ impl PgError {
     pub fn is_connection_broken(&self) -> bool {
         match self {
             PgError::ConnectionClosed => true,
-            PgError::Transport(TransportError::ConnectionReset) => true,
-            PgError::Transport(TransportError::UnexpectedEof) => true,
-            PgError::Transport(TransportError::ConnectionRefused) => true,
+            PgError::Transport(t) => t.is_connection_broken(),
+            PgError::Protocol(_) => true,
             PgError::Server(ref e) => {
-                e.is_connection_exception() || e.is_admin_shutdown() || e.is_crash_shutdown()
+                e.is_connection_exception()
+                    || e.is_admin_shutdown()
+                    || e.is_crash_shutdown()
+                    || e.is_database_dropped()
+                    || e.is_idle_session_timeout()
+                    || e.is_idle_in_transaction_timeout()
+                    || (e.is_fatal() && !e.is_class("28") && !e.is_class("3D"))
             }
             PgError::Io(ref e) => {
                 matches!(
@@ -251,12 +235,48 @@ impl PgError {
         }
     }
 
-    /// Check if this error is potentially retryable without reconnecting.
+    /// Check if this error is potentially retryable without reconnecting
+    /// (or transient during connection establishment).
     pub fn is_retryable(&self) -> bool {
         match self {
-            PgError::Server(e) => e.is_serialization_failure() || e.is_deadlock_detected(),
-            PgError::Transport(TransportError::Timeout) => true,
+            PgError::Server(e) => {
+                e.is_serialization_failure()
+                    || e.is_deadlock_detected()
+                    || e.is_cannot_connect_now()
+                    || e.is_too_many_connections()
+            }
+            PgError::Transport(t) => t.is_transient(),
             PgError::Timeout => true,
+            _ => false,
+        }
+    }
+
+    /// Check if retrying a fresh connection attempt makes sense after this error
+    /// (i.e., transient network/startup conditions, never auth/config/TLS errors).
+    pub(crate) fn is_connect_retryable(&self) -> bool {
+        match self {
+            PgError::Transport(TransportError::TlsHandshake(_))
+            | PgError::Transport(TransportError::TlsNotSupported)
+            | PgError::Transport(TransportError::InvalidConfig(_)) => false,
+            PgError::Transport(_) => true,
+            PgError::Timeout => true,
+            PgError::Server(e) => {
+                e.is_cannot_connect_now()
+                    || e.is_too_many_connections()
+                    || e.is_connection_exception()
+                    || e.is_admin_shutdown()
+                    || e.is_crash_shutdown()
+            }
+            PgError::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ),
             _ => false,
         }
     }
@@ -293,7 +313,16 @@ impl From<crate::auth::AuthError> for PgError {
             crate::auth::AuthError::InsecureAuthentication { method } => PgError::Auth(format!(
                 "refusing {method} authentication over an unencrypted transport"
             )),
-            crate::auth::AuthError::ServerError(msg) => PgError::Other(msg),
+            crate::auth::AuthError::AuthMethodRejected { method, required } => PgError::Auth(
+                format!("server requested {method} authentication, which is rejected by require_auth={required}"),
+            ),
+            crate::auth::AuthError::ChannelBindingRequired => PgError::Auth(
+                "channel_binding=require could not be satisfied (SCRAM-SHA-256-PLUS with TLS channel binding is required)".into(),
+            ),
+            crate::auth::AuthError::AuthMethodDisabled { method, feature } => PgError::Unsupported(
+                format!("{method} authentication is disabled; enable the '{feature}' feature"),
+            ),
+            crate::auth::AuthError::ServerError(err) => PgError::Server(err),
             crate::auth::AuthError::UnexpectedMessage => {
                 PgError::Auth("unexpected message during authentication".into())
             }
@@ -341,6 +370,7 @@ mod tests {
         assert!(PgError::Transport(TransportError::ConnectionRefused).is_connection_broken());
         assert!(!PgError::Transport(TransportError::Timeout).is_connection_broken());
         assert!(PgError::ConnectionClosed.is_connection_broken());
+        assert!(PgError::Protocol(ProtocolError::UnexpectedEof).is_connection_broken());
 
         let err = PgError::Server(Box::new(PgServerError::from_fields(vec![
             (b'S', "FATAL".to_string()),
@@ -373,8 +403,30 @@ mod tests {
         ])));
         assert!(err.is_retryable());
 
+        let err = PgError::Server(Box::new(PgServerError::from_fields(vec![
+            (b'S', "FATAL".to_string()),
+            (b'C', "57P03".to_string()),
+            (b'M', "the database system is starting up".to_string()),
+        ])));
+        assert!(err.is_retryable());
+        assert!(err.is_connect_retryable());
+
+        let err = PgError::Server(Box::new(PgServerError::from_fields(vec![
+            (b'S', "FATAL".to_string()),
+            (b'C', "53300".to_string()),
+            (b'M', "too many clients".to_string()),
+        ])));
+        assert!(err.is_retryable());
+        assert!(err.is_connect_retryable());
+
         assert!(PgError::Transport(TransportError::Timeout).is_retryable());
         assert!(PgError::Timeout.is_retryable());
+
+        assert!(!PgError::Auth("bad password".into()).is_connect_retryable());
+        assert!(
+            !PgError::Transport(TransportError::TlsHandshake("bad cert".into()))
+                .is_connect_retryable()
+        );
 
         let err = PgError::Server(Box::new(PgServerError::from_fields(vec![
             (b'S', "ERROR".to_string()),

@@ -11,7 +11,7 @@ use crate::query::row::{FieldDescription, Row};
 // ---------------------------------------------------------------------------
 
 /// The command tag returned by PostgreSQL for a completed command
-/// (e.g. `"SELECT 3"`, `"INSERT 0 1"`, `"UPDATE 4"`).
+/// (e.g. `"SELECT 3"`, `"INSERT 0 1"`, `"UPDATE 4"`, `"MERGE 2"`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct CommandTag {
@@ -39,18 +39,28 @@ impl CommandTag {
         //   UPDATE <rows>
         //   DELETE <rows>
         //   SELECT <rows>
+        //   MERGE <rows>
         //   MOVE <rows>
         //   FETCH <rows>
         //   COPY <rows>
-        let parts: Vec<&str> = self.tag.split_whitespace().collect();
-        match parts.as_slice() {
-            ["INSERT", _, n] => n.parse().ok(),
-            ["UPDATE", n] => n.parse().ok(),
-            ["DELETE", n] => n.parse().ok(),
-            ["SELECT", n] => n.parse().ok(),
-            ["MOVE", n] => n.parse().ok(),
-            ["FETCH", n] => n.parse().ok(),
-            ["COPY", n] => n.parse().ok(),
+        let mut parts = self.tag.split_whitespace();
+        let cmd = parts.next()?;
+        match cmd {
+            "INSERT" => {
+                let _oid = parts.next()?;
+                let n = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                n.parse().ok()
+            }
+            "UPDATE" | "DELETE" | "SELECT" | "MERGE" | "MOVE" | "FETCH" | "COPY" => {
+                let n = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                n.parse().ok()
+            }
             _ => None,
         }
     }
@@ -167,6 +177,8 @@ mod tests {
         );
         assert_eq!(CommandTag::new("UPDATE 4".into()).rows_affected(), Some(4));
         assert_eq!(CommandTag::new("DELETE 0".into()).rows_affected(), Some(0));
+        assert_eq!(CommandTag::new("MERGE 7".into()).rows_affected(), Some(7));
+        assert_eq!(CommandTag::new("COPY 12".into()).rows_affected(), Some(12));
         assert_eq!(CommandTag::new("CREATE TABLE".into()).rows_affected(), None);
         assert_eq!(CommandTag::new("".into()).rows_affected(), None);
     }

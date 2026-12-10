@@ -23,14 +23,14 @@ use std::time::Duration;
 
 use crate::protocol::{BackendMessage, TransactionStatus};
 
-use crate::connection::{Connection, ConnectionState};
-use crate::error::{PgError, Result};
+use crate::connection::Connection;
+use crate::error::{PgError, PgServerError, Result};
 
 #[cfg(feature = "tracing")]
 use crate::tracing_ext::TARGET_NOTIFICATION;
 
 // ---------------------------------------------------------------------------
-// Notification (re-exported from connection, but documented here)
+// Notification
 // ---------------------------------------------------------------------------
 
 /// An asynchronous notification received from PostgreSQL.
@@ -38,12 +38,6 @@ use crate::tracing_ext::TARGET_NOTIFICATION;
 /// Notifications are delivered via the `LISTEN`/`NOTIFY` protocol. A
 /// notification includes the process ID of the notifying backend, the
 /// channel name, and an optional payload string.
-///
-/// Notifications can arrive at any time — they are interleaved with other
-/// backend messages. The connection buffers them in an internal queue.
-/// Use [`Connection::notifications`] or [`Connection::drain_notifications`]
-/// to retrieve buffered notifications, or [`Connection::wait_for_notification`]
-/// to block until one arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Notification {
@@ -61,15 +55,6 @@ pub struct Notification {
 
 impl Connection {
     /// Start listening for notifications on a channel.
-    ///
-    /// This executes `LISTEN <channel>` on the server. After this call,
-    /// any `NOTIFY` on the same channel (from any connection) will cause
-    /// a `NotificationResponse` message to be sent to this connection.
-    ///
-    /// # Example
-    /// ```ignore
-    /// conn.listen("events").await?;
-    /// ```
     #[must_use = "listen errors should be checked"]
     pub async fn listen(&mut self, channel: &str) -> Result<()> {
         let sql = Self::build_listen_sql(channel);
@@ -81,8 +66,6 @@ impl Connection {
     }
 
     /// Stop listening on a channel.
-    ///
-    /// This executes `UNLISTEN <channel>` on the server.
     #[must_use = "unlisten errors should be checked"]
     pub async fn unlisten(&mut self, channel: &str) -> Result<()> {
         let sql = Self::build_unlisten_sql(channel);
@@ -92,8 +75,6 @@ impl Connection {
     }
 
     /// Stop listening on all channels.
-    ///
-    /// This executes `UNLISTEN *` on the server.
     #[must_use = "unlisten errors should be checked"]
     pub async fn unlisten_all(&mut self) -> Result<()> {
         self.execute("UNLISTEN *").await?;
@@ -101,15 +82,7 @@ impl Connection {
         Ok(())
     }
 
-    /// Send a notification on a channel.
-    ///
-    /// This uses `pg_notify(channel, payload)` which properly handles
-    /// identifier quoting and payload escaping.
-    ///
-    /// # Example
-    /// ```ignore
-    /// conn.notify("events", "user_logged_in").await?;
-    /// ```
+    /// Send a notification on a channel via `pg_notify(channel, payload)`.
     #[must_use = "notify errors should be checked"]
     pub async fn notify(&mut self, channel: &str, payload: &str) -> Result<()> {
         #[cfg(feature = "tracing")]
@@ -120,18 +93,13 @@ impl Connection {
     }
 
     /// Take all buffered notifications from the internal queue.
-    ///
-    /// Notifications can arrive at any time during other operations. They
-    /// are buffered in an internal queue. This method drains the queue
-    /// and returns all notifications that have arrived since the last call.
-    ///
-    /// This is a synchronous operation — no I/O is performed.
     pub fn notifications(&mut self) -> Vec<Notification> {
         self.notification_queue.drain(..).collect()
     }
 
     #[allow(dead_code)]
     async fn read_next_notification_blocking(&mut self) -> Result<Notification> {
+        self.ensure_ready().await?;
         if !self.is_idle() {
             return Err(PgError::InvalidState(
                 "connection must be idle while waiting for notifications".into(),
@@ -139,7 +107,7 @@ impl Connection {
         }
 
         loop {
-            let msg = self.codec.read_message(&mut self.transport).await?;
+            let msg = self.read_msg().await?;
             match msg {
                 BackendMessage::NotificationResponse(body) => {
                     return Ok(Notification {
@@ -161,11 +129,17 @@ impl Connection {
                     }
                 }
                 BackendMessage::ReadyForQuery(body) => {
-                    self.transaction_status = TransactionStatus::from_u8(body.status())
+                    let status = TransactionStatus::from_u8(body.status())
                         .unwrap_or(TransactionStatus::Idle);
-                    self.state = ConnectionState::Idle;
+                    self.on_ready_for_query(status);
                 }
                 BackendMessage::EmptyQueryResponse => {}
+                BackendMessage::ErrorResponse(body) => {
+                    let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
+                    let err = PgError::Server(Box::new(server_err));
+                    self.mark_broken_if_needed(&err);
+                    return Err(err);
+                }
                 _ => {
                     return Err(PgError::InvalidState(
                         "received unexpected backend message while waiting for notification".into(),
@@ -178,21 +152,12 @@ impl Connection {
     /// Wait for the next notification to arrive.
     ///
     /// If a notification is already buffered, it is returned immediately.
-    /// Otherwise, this method blocks (async) until a notification arrives
+    /// Otherwise, this method waits asynchronously until a notification arrives
     /// or the optional timeout expires.
     ///
-    /// On native tokio builds, timeout semantics are real: the read wait is
-    /// raced against the requested deadline. On other targets the timeout path
-    /// remains best-effort and uses an empty query cycle to flush pending
-    /// notifications.
-    ///
-    /// # Example
-    /// ```ignore
-    /// // Wait up to 5 seconds for a notification
-    /// if let Some(notification) = conn.wait_for_notification(Some(Duration::from_secs(5))).await? {
-    ///     println!("Got notification on {}: {}", notification.channel, notification.payload);
-    /// }
-    /// ```
+    /// On both WASI (`wasm32-wasip2`/`wasm32-wasip3`) and native `tokio-transport`
+    /// builds, timeout semantics are real: the read wait is raced against the
+    /// requested deadline.
     #[must_use = "notification errors should be checked"]
     pub async fn wait_for_notification(
         &mut self,
@@ -203,14 +168,44 @@ impl Connection {
             return Ok(Some(n));
         }
 
-        // If timeout is Some(0), return immediately without sending a query
+        // If timeout is Some(0), return immediately without waiting
         if let Some(d) = timeout {
             if d.is_zero() {
                 return Ok(None);
             }
         }
 
-        #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+        #[cfg(target_os = "wasi")]
+        {
+            match timeout {
+                Some(deadline) => {
+                    use futures_concurrency::future::Race;
+                    enum WaitOutcome {
+                        Notification(Result<Notification>),
+                        TimedOut,
+                    }
+
+                    let read_fut = async {
+                        WaitOutcome::Notification(self.read_next_notification_blocking().await)
+                    };
+                    let timer_fut = async {
+                        wasip3::clocks::monotonic_clock::wait_for(
+                            crate::transport::duration_to_wasi(deadline),
+                        )
+                        .await;
+                        WaitOutcome::TimedOut
+                    };
+
+                    match (read_fut, timer_fut).race().await {
+                        WaitOutcome::Notification(res) => res.map(Some),
+                        WaitOutcome::TimedOut => Ok(None),
+                    }
+                }
+                None => self.read_next_notification_blocking().await.map(Some),
+            }
+        }
+
+        #[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
         {
             match timeout {
                 Some(deadline) => {
@@ -225,27 +220,18 @@ impl Connection {
             }
         }
 
-        #[cfg(not(all(not(target_arch = "wasm32"), feature = "tokio-transport")))]
+        #[cfg(all(not(target_os = "wasi"), not(feature = "tokio-transport")))]
         {
-            // Best-effort fallback for targets without a runtime timeout race.
+            // Best-effort fallback for targets without an async timer runtime (e.g. test-native).
             let _ = timeout;
+            self.ensure_ready().await?;
+            self.transition(crate::connection::ConnectionState::ActiveSimpleQuery)?;
 
-            // Send an empty query to trigger a ReadyForQuery cycle.
-            // The server will deliver any pending notifications before
-            // sending ReadyForQuery.
-            self.transition(ConnectionState::ActiveSimpleQuery)?;
+            self.send_msg(&crate::protocol::FrontendMessage::Query { sql: String::new() })
+                .await?;
 
-            self.codec
-                .send(
-                    &mut self.transport,
-                    &crate::protocol::FrontendMessage::Query { sql: String::new() },
-                )
-                .await
-                .map_err(crate::error::Error::from)?;
-
-            // Read messages, collecting notifications
             loop {
-                let msg = self.codec.read_message(&mut self.transport).await?;
+                let msg = self.read_msg().await?;
                 match msg {
                     BackendMessage::NotificationResponse(body) => {
                         let notification = Notification {
@@ -254,17 +240,25 @@ impl Connection {
                             payload: body.message().unwrap_or("").to_string(),
                         };
 
-                        // Continue reading until ReadyForQuery to drain the cycle
                         self.read_until_ready().await?;
-
                         return Ok(Some(notification));
                     }
                     BackendMessage::EmptyQueryResponse => {}
                     BackendMessage::ReadyForQuery(body) => {
-                        self.transaction_status = TransactionStatus::from_u8(body.status())
+                        let status = TransactionStatus::from_u8(body.status())
                             .unwrap_or(TransactionStatus::Idle);
-                        self.state = ConnectionState::Idle;
+                        self.on_ready_for_query(status);
                         break;
+                    }
+                    BackendMessage::ErrorResponse(body) => {
+                        let server_err =
+                            PgServerError::from_error_body(&body).map_err(PgError::Io)?;
+                        let err = PgError::Server(Box::new(server_err));
+                        self.mark_broken_if_needed(&err);
+                        if !self.is_closed() {
+                            self.read_until_ready().await?;
+                        }
+                        return Err(err);
                     }
                     BackendMessage::NoticeResponse(body) => {
                         if let Ok(notice) = crate::query::Notice::from_fields(&body) {
@@ -282,23 +276,11 @@ impl Connection {
                 }
             }
 
-            // No notification arrived during this cycle
             Ok(self.notification_queue.pop_front())
         }
     }
 
     /// Wait for a notification with a timeout.
-    ///
-    /// If the notification queue already contains a notification, returns it
-    /// immediately. Otherwise, waits up to `timeout` for a new notification.
-    /// Returns `Ok(None)` if no notification arrives within the timeout.
-    ///
-    /// # Example
-    /// ```ignore
-    /// if let Some(n) = conn.wait_for_notification_with_timeout(Duration::from_secs(5)).await? {
-    ///     println!("Got notification on {}: {}", n.channel, n.payload);
-    /// }
-    /// ```
     #[must_use = "notification errors should be checked"]
     pub async fn wait_for_notification_with_timeout(
         &mut self,
@@ -315,31 +297,9 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{Codec, ServerParams};
-    use crate::config::Config;
-    use crate::connection::ConnectionState;
-    use crate::protocol::TransactionStatus;
-    use crate::transport::{BufferedTransport, ClientTransport, MockTransport, PgTransport};
-    use std::collections::VecDeque;
 
     fn make_connection(read_data: Vec<u8>) -> Connection {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(read_data),
-        )));
-        Connection {
-            transport,
-            codec: Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        }
+        Connection::from_mock_data(read_data)
     }
 
     fn build_command_complete_msg(tag: &str) -> Vec<u8> {
@@ -461,7 +421,6 @@ mod tests {
     #[tokio::test]
     async fn test_notify() {
         let mut data = Vec::new();
-        // pg_notify returns a row
         data.extend_from_slice(&build_row_description_msg(&[(
             "pg_notify",
             crate::types::TEXT_OID,
@@ -479,7 +438,6 @@ mod tests {
     async fn test_notifications_buffered() {
         let mut conn = make_connection(vec![]);
 
-        // Manually push notifications into the queue
         conn.notification_queue.push_back(Notification {
             process_id: 1,
             channel: "ch1".to_string(),
@@ -495,8 +453,6 @@ mod tests {
         assert_eq!(notifications.len(), 2);
         assert_eq!(notifications[0].channel, "ch1");
         assert_eq!(notifications[1].channel, "ch2");
-
-        // Queue should be empty now
         assert!(conn.notifications().is_empty());
     }
 
@@ -504,14 +460,12 @@ mod tests {
     async fn test_wait_for_notification_from_queue() {
         let mut conn = make_connection(vec![]);
 
-        // Pre-buffer a notification
         conn.notification_queue.push_back(Notification {
             process_id: 42,
             channel: "test".to_string(),
             payload: "payload".to_string(),
         });
 
-        // Should return immediately from the queue
         let n = conn.wait_for_notification(None).await.unwrap();
         assert!(n.is_some());
         let n = n.unwrap();
@@ -523,11 +477,8 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_notification_from_server() {
         let mut data = Vec::new();
-        // EmptyQueryResponse for the empty query
         data.extend_from_slice(&[b'I', 0, 0, 0, 4]); // EmptyQueryResponse
-                                                     // NotificationResponse
         data.extend_from_slice(&build_notification_response(99, "events", "user_login"));
-        // ReadyForQuery
         data.extend_from_slice(&build_ready_for_query(b'I'));
 
         let mut conn = make_connection(data);
@@ -543,14 +494,12 @@ mod tests {
     async fn test_wait_for_notification_with_timeout_from_queue() {
         let mut conn = make_connection(vec![]);
 
-        // Pre-buffer a notification
         conn.notification_queue.push_back(Notification {
             process_id: 7,
             channel: "timeout_ch".to_string(),
             payload: "timeout_payload".to_string(),
         });
 
-        // Should return immediately from the queue, ignoring the timeout
         let n = conn
             .wait_for_notification_with_timeout(Duration::from_secs(60))
             .await
@@ -565,8 +514,6 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_notification_zero_timeout() {
         let mut conn = make_connection(vec![]);
-
-        // With zero timeout and empty queue, should return None immediately
         let n = conn
             .wait_for_notification(Some(Duration::ZERO))
             .await
@@ -577,8 +524,6 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_notification_with_timeout_zero() {
         let mut conn = make_connection(vec![]);
-
-        // wait_for_notification_with_timeout with zero duration
         let n = conn
             .wait_for_notification_with_timeout(Duration::ZERO)
             .await

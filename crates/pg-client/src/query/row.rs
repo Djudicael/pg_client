@@ -3,12 +3,15 @@
 //! This module defines [`FieldDescription`] (metadata for a single column)
 //! and [`Row`] (a single result row with typed accessors).
 
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::protocol::Oid;
-use crate::types::{Format, FromSql};
+use bytes::{Bytes, BytesMut};
+use fallible_iterator::FallibleIterator;
 
 use crate::error::{PgError, Result};
+use crate::protocol::Oid;
+use crate::types::{Format, FromSql};
 
 // ---------------------------------------------------------------------------
 // FieldDescription
@@ -97,27 +100,70 @@ impl FieldDescription {
 // ---------------------------------------------------------------------------
 
 /// A single row from a query result.
+///
+/// Column byte slices are backed by a single shared [`Bytes`] buffer from the
+/// wire `DataRow` frame, avoiding per-column heap allocations.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Row {
     columns: Arc<Vec<FieldDescription>>,
-    values: Vec<Option<Vec<u8>>>,
+    buffer: Bytes,
+    ranges: Vec<Option<Range<usize>>>,
 }
 
 impl Row {
-    /// Create a new row from column descriptions and raw values.
+    /// Create a new row directly from a protocol `DataRowBody` without copying
+    /// each column into its own allocation.
+    pub(crate) fn from_data_row(
+        columns: Arc<Vec<FieldDescription>>,
+        body: crate::protocol::backend::DataRowBody,
+    ) -> Result<Self> {
+        let buffer = body.buffer_bytes().clone();
+        let mut ranges = Vec::with_capacity(columns.len());
+        let mut iter = body.ranges();
+        while let Some(range) = iter.next()? {
+            ranges.push(range);
+        }
+        Ok(Self {
+            columns,
+            buffer,
+            ranges,
+        })
+    }
+
+    /// Create a new row from column descriptions and raw values (primarily used
+    /// by unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(columns: Arc<Vec<FieldDescription>>, values: Vec<Option<Vec<u8>>>) -> Self {
-        Self { columns, values }
+        let total_bytes: usize = values.iter().filter_map(|v| v.as_ref().map(Vec::len)).sum();
+        let mut buf = BytesMut::with_capacity(total_bytes);
+        let mut ranges = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Some(bytes) => {
+                    let start = buf.len();
+                    buf.extend_from_slice(&bytes);
+                    let end = buf.len();
+                    ranges.push(Some(start..end));
+                }
+                None => ranges.push(None),
+            }
+        }
+        Self {
+            columns,
+            buffer: buf.freeze(),
+            ranges,
+        }
     }
 
     /// Number of columns in the row.
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.ranges.len()
     }
 
     /// Returns `true` if the row has no columns.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.ranges.is_empty()
     }
 
     /// Returns the column descriptions.
@@ -125,26 +171,25 @@ impl Row {
         &self.columns
     }
 
-    /// Returns `true` if the value at `index` is SQL NULL.
+    /// Returns `true` if the value at `index` is SQL NULL (or out of bounds).
     pub fn is_null(&self, index: usize) -> bool {
-        match self.values.get(index) {
-            Some(value) => value.is_none(),
-            None => true,
-        }
+        self.ranges.get(index).is_none_or(Option::is_none)
     }
 
-    /// Returns the raw bytes for the column at `index`, or `None` if NULL.
+    /// Returns the raw bytes for the column at `index`, or `None` if NULL or out of bounds.
     pub fn get_raw(&self, index: usize) -> Option<&[u8]> {
-        self.values.get(index).and_then(|v| v.as_deref())
+        self.ranges
+            .get(index)
+            .and_then(|r| r.as_ref().map(|range| &self.buffer[range.clone()]))
     }
 
     /// Decode the column at `index` as type `T`.
     ///
     /// # Type inference
     ///
-    /// The type `T` must implement `FromSql` for the column's PostgreSQL
-    /// type OID. If the types don't match, a `TypeConversion` error is
-    /// returned.
+    /// The type `T` must implement [`FromSql`] and accept the column's
+    /// PostgreSQL type OID via [`FromSql::accepts`]. If the types don't match,
+    /// a [`PgError::TypeConversion`] error is returned.
     ///
     /// # NULL handling
     ///
@@ -153,7 +198,7 @@ impl Row {
     /// `Option<T>` as the type parameter:
     ///
     /// ```rust,ignore
-    /// let val: Option<i32> = row.get(0)?; // NULL → None
+    /// let val: Option<i32> = row.get(0)?; // NULL -> None
     /// ```
     ///
     /// # Errors
@@ -163,7 +208,6 @@ impl Row {
     /// - `PgError::TypeConversion` — type mismatch between PG type and `T`
     #[must_use = "column access errors should be checked"]
     pub fn get<T: FromSql>(&self, index: usize) -> Result<T> {
-        let raw = self.get_raw(index);
         let field = self
             .columns
             .get(index)
@@ -171,10 +215,19 @@ impl Row {
                 index,
                 count: self.columns.len(),
             })?;
+        let slot = self
+            .ranges
+            .get(index)
+            .ok_or(PgError::ColumnIndexOutOfBounds {
+                index,
+                count: self.ranges.len(),
+            })?;
+        let raw = slot.as_ref().map(|range| &self.buffer[range.clone()]);
+
         let ty = crate::types::Type::from_oid(field.type_oid).unwrap_or_else(|| {
             crate::types::Type::new(
                 "unknown".into(),
-                0,
+                field.type_oid,
                 crate::types::Kind::Pseudo,
                 "pg_catalog".into(),
             )
@@ -184,7 +237,20 @@ impl Row {
         } else {
             Format::Text
         };
-        T::from_sql(&ty, raw, format).map_err(PgError::TypeConversion)
+        T::from_sql_checked(&ty, raw, format).map_err(|e| {
+            if raw.is_none()
+                && matches!(
+                    &e,
+                    crate::types::Error::Conversion(msg) if msg == "unexpected NULL"
+                )
+            {
+                PgError::UnexpectedNull {
+                    column: field.name().to_string(),
+                }
+            } else {
+                PgError::TypeConversion(e)
+            }
+        })
     }
 
     /// Decode a column by name as type `T`.
@@ -263,6 +329,9 @@ mod tests {
         let row = Row::new(cols, vec![None]);
         assert!(row.is_null(0));
         assert_eq!(row.get_raw(0), None);
+        assert_eq!(row.get::<Option<String>>(0).unwrap(), None);
+        let err = row.get::<String>(0).unwrap_err();
+        assert!(matches!(err, PgError::UnexpectedNull { ref column } if column == "name"));
     }
 
     #[test]
@@ -279,6 +348,32 @@ mod tests {
         let row = Row::new(cols, vec![Some(b"42".to_vec())]);
         let val: i32 = row.get(0).unwrap();
         assert_eq!(val, 42);
+    }
+
+    #[test]
+    fn test_row_type_mismatch_rejected() {
+        let cols = Arc::new(vec![
+            FieldDescription::new("id".into(), 0, 0, crate::types::INT4_OID, 4, -1, 1),
+            FieldDescription::new("big".into(), 0, 0, crate::types::INT8_OID, 8, -1, 1),
+        ]);
+        let row = Row::new(
+            cols,
+            vec![
+                Some(42i32.to_be_bytes().to_vec()),
+                Some(123456789i64.to_be_bytes().to_vec()),
+            ],
+        );
+
+        // Must not interpret INT4 binary bytes as String
+        assert!(matches!(
+            row.get::<String>(0),
+            Err(PgError::TypeConversion(_))
+        ));
+        // Must not reinterpret INT8 bits as f64
+        assert!(matches!(row.get::<f64>(1), Err(PgError::TypeConversion(_))));
+        // Matching types succeed
+        assert_eq!(row.get::<i32>(0).unwrap(), 42);
+        assert_eq!(row.get::<i64>(1).unwrap(), 123456789);
     }
 
     #[test]

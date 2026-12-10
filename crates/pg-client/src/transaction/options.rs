@@ -34,7 +34,7 @@ pub struct TransactionOptions {
     pub isolation_level: Option<IsolationLevel>,
     /// `true` for read-only, `false` for read-write, `None` to omit.
     pub read_only: Option<bool>,
-    /// `true` for deferrable (only valid with SERIALIZABLE and READ ONLY).
+    /// `true` for `DEFERRABLE`, `false` for `NOT DEFERRABLE`, `None` to omit.
     pub deferrable: Option<bool>,
 }
 
@@ -76,8 +76,12 @@ impl TransactionOptions {
                 " READ WRITE"
             });
         }
-        if self.deferrable == Some(true) {
-            sql.push_str(" DEFERRABLE");
+        if let Some(deferrable) = self.deferrable {
+            sql.push_str(if deferrable {
+                " DEFERRABLE"
+            } else {
+                " NOT DEFERRABLE"
+            });
         }
         sql
     }

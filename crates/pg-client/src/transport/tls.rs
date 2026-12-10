@@ -4,9 +4,11 @@
 //! `TlsTransport` — a wrapper that encrypts an underlying `AsyncTransport`.
 
 #[cfg(feature = "tls")]
+use std::collections::HashMap;
+#[cfg(feature = "tls")]
 use std::io::{Read, Write};
 #[cfg(feature = "tls")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "tls")]
 use rustls::pki_types::pem::PemObject;
@@ -15,12 +17,21 @@ use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
 use super::{AsyncTransport, BufferedTransport, TransportError};
 
+#[cfg(feature = "tls")]
+const TLS_READ_BUF_SIZE: usize = 8192;
+
+#[cfg(feature = "tls")]
+const TLS_MAX_IDLE_OUTGOING_CAP: usize = 256 * 1024;
+
+#[cfg(feature = "tls")]
+const TLS_CONFIG_CACHE_MAX_ENTRIES: usize = 64;
+
 // ----------------------------------------------------------------------------
 // TLS Configuration
 // ----------------------------------------------------------------------------
 
 /// TLS configuration for PostgreSQL connections.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct TlsConfig {
     /// SSL mode — controls whether and how TLS is negotiated.
@@ -53,6 +64,39 @@ pub struct TlsConfig {
     /// the process-wide `rustls` default provider.
     #[cfg(feature = "tls")]
     pub crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+}
+
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("TlsConfig");
+        s.field("mode", &self.mode)
+            .field("server_name", &self.server_name)
+            .field(
+                "ca_cert",
+                &self
+                    .ca_cert
+                    .as_ref()
+                    .map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field(
+                "client_cert",
+                &self
+                    .client_cert
+                    .as_ref()
+                    .map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("accept_invalid_certs", &self.accept_invalid_certs);
+        #[cfg(feature = "tls")]
+        s.field(
+            "crypto_provider",
+            &self.crypto_provider.as_ref().map(|_| "<custom>"),
+        );
+        s.finish()
+    }
 }
 
 impl TlsConfig {
@@ -182,11 +226,11 @@ impl std::fmt::Display for SslMode {
 }
 
 // ----------------------------------------------------------------------------
-// rustls ClientConfig builder
+// rustls ClientConfig builder & cache
 // ----------------------------------------------------------------------------
 
 #[cfg(feature = "tls")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TlsVerificationPolicy {
     InsecureNoVerify,
     VerifyCaOnly,
@@ -195,7 +239,7 @@ enum TlsVerificationPolicy {
 
 #[cfg(feature = "tls")]
 fn verification_policy(config: &TlsConfig) -> TlsVerificationPolicy {
-    if config.accept_invalid_certs || matches!(config.mode, SslMode::Require) {
+    if config.accept_invalid_certs || matches!(config.mode, SslMode::Prefer | SslMode::Require) {
         TlsVerificationPolicy::InsecureNoVerify
     } else if matches!(config.mode, SslMode::VerifyCa) {
         TlsVerificationPolicy::VerifyCaOnly
@@ -205,8 +249,66 @@ fn verification_policy(config: &TlsConfig) -> TlsVerificationPolicy {
 }
 
 #[cfg(feature = "tls")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TlsConfigCacheKey {
+    policy: TlsVerificationPolicy,
+    ca_cert: Option<Vec<u8>>,
+    client_cert: Option<Vec<u8>>,
+    client_key: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "tls")]
+fn tls_config_cache() -> &'static Mutex<HashMap<TlsConfigCacheKey, Arc<rustls::ClientConfig>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TlsConfigCacheKey, Arc<rustls::ClientConfig>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "tls")]
+fn get_or_build_rustls_config(
+    config: &TlsConfig,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    // Only cache configs using the default crypto provider (avoids retaining
+    // or aliasing arbitrary caller-provided CryptoProvider Arcs).
+    if config.crypto_provider.is_some() {
+        return build_rustls_config(config);
+    }
+
+    let key = TlsConfigCacheKey {
+        policy: verification_policy(config),
+        ca_cert: config.ca_cert.clone(),
+        client_cert: config.client_cert.clone(),
+        client_key: config.client_key.clone(),
+    };
+
+    if let Ok(cache) = tls_config_cache().lock() {
+        if let Some(existing) = cache.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+
+    let built = build_rustls_config(config)?;
+
+    if let Ok(mut cache) = tls_config_cache().lock() {
+        if cache.len() >= TLS_CONFIG_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&built));
+    }
+
+    Ok(built)
+}
+
+#[cfg(feature = "tls")]
 fn build_rustls_config(config: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, TransportError> {
     use rustls::client::ClientConfig as RustlsClientConfig;
+
+    // Validate mTLS configuration: require both cert and key or neither.
+    if config.client_cert.is_some() != config.client_key.is_some() {
+        return Err(TransportError::InvalidConfig(
+            "mTLS requires both client_cert and client_key to be configured".into(),
+        ));
+    }
 
     // 1. Select CryptoProvider
     let crypto_provider = match config.crypto_provider.clone() {
@@ -294,12 +396,18 @@ fn build_protocol_versions(
 fn default_crypto_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TransportError> {
     #[cfg(feature = "tls-aws-lc-rs")]
     {
-        Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        Ok(Arc::clone(PROVIDER.get_or_init(|| {
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        })))
     }
 
     #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-pure"))]
     {
-        Ok(Arc::new(rustls_pure::provider()))
+        static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        Ok(Arc::clone(
+            PROVIDER.get_or_init(|| Arc::new(rustls_pure::provider())),
+        ))
     }
 
     #[cfg(all(not(feature = "tls-aws-lc-rs"), not(feature = "tls-pure")))]
@@ -308,7 +416,9 @@ fn default_crypto_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, Tran
             .cloned()
             .ok_or_else(|| {
                 TransportError::InvalidConfig(
-                    "no TLS crypto provider configured: enable the 'tls-aws-lc-rs' or                      'tls-pure' feature, install a process-wide rustls default provider,                      or set TlsConfig::crypto_provider"
+                    "no TLS crypto provider configured: enable the 'tls-aws-lc-rs' or \
+                     'tls-pure' feature, install a process-wide rustls default provider, \
+                     or set TlsConfig::crypto_provider"
                         .into(),
                 )
             })
@@ -371,15 +481,15 @@ fn parse_private_key(
 fn compute_tls_server_end_point(
     cert: &rustls::pki_types::CertificateDer<'_>,
 ) -> Result<Option<Vec<u8>>, TransportError> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| {
         TransportError::TlsHandshake(format!("failed to parse peer certificate: {e}"))
     })?;
 
-    let signature_oid = cert.signature_algorithm.algorithm.to_id_string();
+    let signature_oid = parsed.signature_algorithm.algorithm.to_id_string();
     let der = cert.as_ref();
 
     let digest = match signature_oid.as_str() {
-        // md5WithRSAEncryption, sha1WithRSAEncryption, ecdsa-with-SHA1
+        // md5WithRSAEncryption, sha1WithRSAEncryption, ecdsa-with-SHA1 -> SHA-256 (RFC 5929 §4.1)
         "1.2.840.113549.1.1.4" | "1.2.840.113549.1.1.5" | "1.2.840.10045.4.1" => {
             Sha256::digest(der).to_vec()
         }
@@ -391,8 +501,29 @@ fn compute_tls_server_end_point(
         "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Sha384::digest(der).to_vec(),
         // sha512WithRSAEncryption, ecdsa-with-SHA512
         "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Sha512::digest(der).to_vec(),
-        // Unsupported / currently unparsed signature algorithms (for example
-        // RSASSA-PSS with parameters) fall back to non-channel-bound SCRAM.
+        // Ed25519 (1.3.101.112) and Ed448 (1.3.101.113): PostgreSQL / OpenSSL
+        // fall back to SHA-256 when the signature algorithm has no intrinsic digest.
+        "1.3.101.112" | "1.3.101.113" => Sha256::digest(der).to_vec(),
+        // RSASSA-PSS (1.2.840.113549.1.1.10): inspect hashAlgorithm parameter if present,
+        // defaulting to SHA-256 (RFC 4055 default SHA-1 maps to SHA-256 per RFC 5929).
+        "1.2.840.113549.1.1.10" => {
+            let pss_hash = parsed
+                .signature_algorithm
+                .parameters
+                .as_ref()
+                .and_then(|p| {
+                    x509_parser::signature_algorithm::RsaSsaPssParams::try_from(p)
+                        .ok()
+                        .map(|pss| pss.hash_algorithm_oid().to_id_string())
+                });
+            match pss_hash.as_deref() {
+                Some("2.16.840.1.101.3.4.2.4") => Sha224::digest(der).to_vec(),
+                Some("2.16.840.1.101.3.4.2.2") => Sha384::digest(der).to_vec(),
+                Some("2.16.840.1.101.3.4.2.3") => Sha512::digest(der).to_vec(),
+                // SHA-256, SHA-1, or omitted default -> SHA-256
+                _ => Sha256::digest(der).to_vec(),
+            }
+        }
         _ => return Ok(None),
     };
 
@@ -531,10 +662,27 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 // ----------------------------------------------------------------------------
 
 #[cfg(feature = "tls")]
+fn map_tls_runtime_io_error(err: std::io::Error) -> TransportError {
+    TransportError::from_io_error(err)
+}
+
+#[cfg(feature = "tls")]
+fn map_tls_runtime_error(err: rustls::Error) -> TransportError {
+    TransportError::Io(format!("TLS protocol error: {}", err))
+}
+
+#[cfg(feature = "tls")]
 pub struct TlsTransport<T: AsyncTransport> {
     tls_conn: rustls::ClientConnection,
     inner: T,
     tls_server_end_point: Option<Vec<u8>>,
+    // Reusable ciphertext read buffer — avoids 8 KiB stack arrays across `.await`
+    // and preserves any tail ciphertext across multiple `read_tls()` calls.
+    cipher_buf: Vec<u8>,
+    cipher_pos: usize,
+    cipher_len: usize,
+    // Reusable outgoing ciphertext buffer for `write_tls()`.
+    outgoing_buf: Vec<u8>,
 }
 
 #[cfg(feature = "tls")]
@@ -558,10 +706,13 @@ impl<T: AsyncTransport> TlsTransport<T> {
         })?;
 
         let mut inner = inner;
-        let mut handshake_buf = [0u8; 8192];
+        let mut cipher_buf = vec![0u8; TLS_READ_BUF_SIZE];
+        let mut cipher_pos = 0usize;
+        let mut cipher_len = 0usize;
+        let mut outgoing_buf = Vec::with_capacity(TLS_READ_BUF_SIZE);
 
         let mut iterations = 0;
-        const MAX_HANDSHAKE_ITERATIONS: u32 = 100;
+        const MAX_HANDSHAKE_ITERATIONS: u32 = 256;
 
         loop {
             iterations += 1;
@@ -571,41 +722,66 @@ impl<T: AsyncTransport> TlsTransport<T> {
                 ));
             }
 
-            // 1. Write any pending outgoing TLS data
-            let mut outgoing = Vec::new();
-            tls_conn
-                .write_tls(&mut outgoing)
-                .map_err(|e| TransportError::TlsHandshake(format!("write_tls: {}", e)))?;
-            if !outgoing.is_empty() {
-                inner.write_all(&outgoing).await?;
+            // 1. Drain ALL pending outgoing TLS handshake records.
+            let mut wrote_any = false;
+            while tls_conn.wants_write() {
+                outgoing_buf.clear();
+                let n = tls_conn
+                    .write_tls(&mut outgoing_buf)
+                    .map_err(|e| TransportError::TlsHandshake(format!("write_tls: {}", e)))?;
+                if n == 0 {
+                    break;
+                }
+                inner.write_all(&outgoing_buf).await?;
+                wrote_any = true;
+            }
+            if wrote_any {
                 inner.flush().await?;
             }
 
-            // 2. Check if handshake is complete
+            // 2. Check if handshake is complete (only after flushing all outgoing flights!).
             if !tls_conn.is_handshaking() {
                 break;
             }
 
-            // 3. Read incoming TLS data
-            let n = inner.read(&mut handshake_buf).await?;
-            if n == 0 {
-                return Err(TransportError::UnexpectedEof);
+            // 3. Refill ciphertext buffer if all previously read bytes were consumed.
+            if cipher_pos >= cipher_len {
+                let n = inner.read(&mut cipher_buf).await?;
+                if n == 0 {
+                    return Err(TransportError::UnexpectedEof);
+                }
+                cipher_pos = 0;
+                cipher_len = n;
             }
 
-            // 4. Feed data to rustls and process
-            let bytes_read = tls_conn
-                .read_tls(&mut &handshake_buf[..n])
-                .map_err(|e| TransportError::TlsHandshake(format!("read_tls: {}", e)))?;
+            // 4. Feed ciphertext to rustls in a loop (`read_tls` consumes at most ~4 KiB per call).
+            while cipher_pos < cipher_len && tls_conn.is_handshaking() {
+                let mut slice = &cipher_buf[cipher_pos..cipher_len];
+                let bytes_read = tls_conn
+                    .read_tls(&mut slice)
+                    .map_err(|e| TransportError::TlsHandshake(format!("read_tls: {}", e)))?;
 
-            if bytes_read == 0 {
-                return Err(TransportError::TlsHandshake(
-                    "TLS handshake stalled: no data consumed".into(),
-                ));
+                if bytes_read == 0 {
+                    // Flush any generated alerts/responses before erroring.
+                    while tls_conn.wants_write() {
+                        outgoing_buf.clear();
+                        let n = tls_conn.write_tls(&mut outgoing_buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = inner.write_all(&outgoing_buf).await;
+                    }
+                    return Err(TransportError::TlsHandshake(
+                        "TLS handshake stalled: no data consumed".into(),
+                    ));
+                }
+
+                cipher_pos += bytes_read;
+
+                tls_conn.process_new_packets().map_err(|e| {
+                    TransportError::TlsHandshake(format!("process_new_packets: {}", e))
+                })?;
             }
-
-            tls_conn
-                .process_new_packets()
-                .map_err(|e| TransportError::TlsHandshake(format!("process_new_packets: {}", e)))?;
         }
 
         if tls_conn.is_handshaking() {
@@ -625,6 +801,10 @@ impl<T: AsyncTransport> TlsTransport<T> {
             tls_conn,
             inner,
             tls_server_end_point,
+            cipher_buf,
+            cipher_pos,
+            cipher_len,
+            outgoing_buf,
         })
     }
 
@@ -646,14 +826,22 @@ impl<T: AsyncTransport> TlsTransport<T> {
             .cloned()
     }
 
-    /// Flush TLS ciphertext from rustls to the underlying async transport.
+    /// Drain ALL queued TLS ciphertext records from rustls to the underlying transport.
     async fn flush_tls_outgoing(&mut self) -> Result<(), TransportError> {
-        let mut outgoing = Vec::new();
-        self.tls_conn
-            .write_tls(&mut outgoing)
-            .map_err(|e| TransportError::TlsHandshake(format!("write_tls: {}", e)))?;
-        if !outgoing.is_empty() {
-            self.inner.write_all(&outgoing).await?;
+        while self.tls_conn.wants_write() {
+            self.outgoing_buf.clear();
+            let n = self
+                .tls_conn
+                .write_tls(&mut self.outgoing_buf)
+                .map_err(map_tls_runtime_io_error)?;
+            if n == 0 {
+                break;
+            }
+            self.inner.write_all(&self.outgoing_buf).await?;
+        }
+        if self.outgoing_buf.capacity() > TLS_MAX_IDLE_OUTGOING_CAP {
+            self.outgoing_buf.clear();
+            self.outgoing_buf.shrink_to(TLS_READ_BUF_SIZE);
         }
         Ok(())
     }
@@ -670,46 +858,92 @@ impl<T: AsyncTransport> AsyncTransport for TlsTransport<T> {
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         loop {
             match self.tls_conn.reader().read(buf) {
-                Ok(n) => {
-                    if n == 0 {
-                        return Ok(0);
-                    }
-                    return Ok(n);
-                }
+                Ok(n) => return Ok(n),
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                     return Ok(0);
                 }
                 Err(e) => {
-                    return Err(TransportError::TlsHandshake(format!("TLS read: {}", e)));
+                    return Err(map_tls_runtime_io_error(e));
                 }
             }
 
-            let mut cipher_buf = [0u8; 8192];
-            let n = self.inner.read(&mut cipher_buf).await?;
-            if n == 0 {
-                return Err(TransportError::UnexpectedEof);
+            // If we have no unconsumed ciphertext from the previous socket read,
+            // read more ciphertext from the underlying transport.
+            if self.cipher_pos >= self.cipher_len {
+                if self.cipher_buf.len() < TLS_READ_BUF_SIZE {
+                    self.cipher_buf.resize(TLS_READ_BUF_SIZE, 0);
+                }
+                let n = self.inner.read(&mut self.cipher_buf).await?;
+                if n == 0 {
+                    return Err(TransportError::UnexpectedEof);
+                }
+                self.cipher_pos = 0;
+                self.cipher_len = n;
             }
 
-            self.tls_conn
-                .read_tls(&mut &cipher_buf[..n])
-                .map_err(|e| TransportError::TlsHandshake(format!("read_tls: {}", e)))?;
-            self.tls_conn
-                .process_new_packets()
-                .map_err(|e| TransportError::TlsHandshake(format!("process_new_packets: {}", e)))?;
+            // Feed ciphertext to rustls in a loop because `read_tls` consumes at
+            // most ~4 KiB per call. Stop feeding early as soon as decrypted
+            // plaintext is ready to read, keeping any leftover ciphertext in
+            // `self.cipher_buf[self.cipher_pos..self.cipher_len]`.
+            while self.cipher_pos < self.cipher_len {
+                let mut slice = &self.cipher_buf[self.cipher_pos..self.cipher_len];
+                let consumed = self
+                    .tls_conn
+                    .read_tls(&mut slice)
+                    .map_err(map_tls_runtime_io_error)?;
+                self.cipher_pos += consumed;
+
+                let io_state = self
+                    .tls_conn
+                    .process_new_packets()
+                    .map_err(map_tls_runtime_error)?;
+
+                // Transmit any TLS 1.3 KeyUpdate responses or alerts generated
+                // while processing incoming records.
+                if self.tls_conn.wants_write() {
+                    self.flush_tls_outgoing().await?;
+                    self.inner.flush().await?;
+                }
+
+                if io_state.plaintext_bytes_to_read() > 0 || io_state.peer_has_closed() {
+                    break;
+                }
+
+                if consumed == 0 {
+                    return Err(TransportError::Io(
+                        "TLS read stalled: deframer made no progress".into(),
+                    ));
+                }
+            }
         }
     }
 
     async fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
-        let n = self
-            .tls_conn
-            .writer()
-            .write(buf)
-            .map_err(|e| TransportError::TlsHandshake(format!("TLS write: {}", e)))?;
-        self.flush_tls_outgoing().await?;
-        Ok(n)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        loop {
+            let n = self
+                .tls_conn
+                .writer()
+                .write(buf)
+                .map_err(map_tls_runtime_io_error)?;
+            if n == 0 {
+                // rustls outgoing buffer (~64 KiB) is full; drain it and retry.
+                self.flush_tls_outgoing().await?;
+                continue;
+            }
+            self.flush_tls_outgoing().await?;
+            return Ok(n);
+        }
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
@@ -719,10 +953,19 @@ impl<T: AsyncTransport> AsyncTransport for TlsTransport<T> {
                 .tls_conn
                 .writer()
                 .write(&buf[written..])
-                .map_err(|e| TransportError::TlsHandshake(format!("TLS write: {}", e)))?;
+                .map_err(map_tls_runtime_io_error)?;
+            if n == 0 {
+                // rustls outgoing buffer (~64 KiB) is full; drain to socket before
+                // encrypting more plaintext so we never spin forever.
+                self.flush_tls_outgoing().await?;
+                continue;
+            }
             written += n;
         }
-        self.flush_tls_outgoing().await?;
+        // Flush large writes immediately; small writes batch inside rustls until `flush()`.
+        if buf.len() >= 16 * 1024 {
+            self.flush_tls_outgoing().await?;
+        }
         Ok(())
     }
 
@@ -742,7 +985,7 @@ impl<T: AsyncTransport> AsyncTransport for TlsTransport<T> {
         self.tls_conn
             .writer()
             .flush()
-            .map_err(|e| TransportError::TlsHandshake(format!("TLS flush: {}", e)))?;
+            .map_err(map_tls_runtime_io_error)?;
         self.flush_tls_outgoing().await?;
         self.inner.flush().await
     }
@@ -759,13 +1002,12 @@ impl<T: AsyncTransport> AsyncTransport for TlsTransport<T> {
 // ----------------------------------------------------------------------------
 
 /// Result of PostgreSQL SSL negotiation.
-#[allow(clippy::large_enum_variant)]
 pub enum PgTransport<T: AsyncTransport> {
     /// Plaintext connection (no TLS).
     Plain(BufferedTransport<T>),
-    /// TLS-encrypted connection.
+    /// TLS-encrypted connection (`rustls` handles record buffering directly).
     #[cfg(feature = "tls")]
-    Tls(BufferedTransport<TlsTransport<T>>),
+    Tls(Box<TlsTransport<T>>),
 }
 
 impl<T: AsyncTransport> AsyncTransport for PgTransport<T> {
@@ -854,14 +1096,11 @@ impl<T: AsyncTransport> PgTransport<T> {
     #[cfg(feature = "tls")]
     pub fn tls_info(&self) -> Option<TlsInfo> {
         match self {
-            Self::Tls(t) => {
-                let inner = t.inner();
-                Some(TlsInfo {
-                    protocol_version: inner.protocol_version().map(|v| format!("{:?}", v)),
-                    cipher_suite: inner.negotiated_cipher_suite().map(|v| format!("{:?}", v)),
-                    peer_certificate: inner.peer_certificate().map(|c| c.to_vec()),
-                })
-            }
+            Self::Tls(t) => Some(TlsInfo {
+                protocol_version: t.protocol_version().map(|v| format!("{:?}", v)),
+                cipher_suite: t.negotiated_cipher_suite().map(|v| format!("{:?}", v)),
+                peer_certificate: t.peer_certificate().map(|c| c.to_vec()),
+            }),
             Self::Plain(_) => None,
         }
     }
@@ -883,6 +1122,7 @@ pub struct TlsInfo {
 }
 
 /// Verify that `SystemTime::now()` works on this platform.
+#[cfg(any(feature = "tls", test))]
 fn check_time_available() -> Result<(), TransportError> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -900,15 +1140,20 @@ fn check_time_available() -> Result<(), TransportError> {
 /// Negotiate TLS with a PostgreSQL server.
 ///
 /// This implements the PostgreSQL SSL negotiation protocol:
-/// 1. Send SSLRequest message
-/// 2. Read server response (single byte: 'S' or 'N')
-/// 3. If 'S', perform TLS handshake
-/// 4. If 'N', handle based on SslMode
+/// 1. If `SslMode::Disable`, return plaintext immediately without sending SSLRequest
+/// 2. Send SSLRequest message
+/// 3. Read server response (single byte: 'S' or 'N')
+/// 4. If 'S', perform TLS handshake
+/// 5. If 'N', handle based on SslMode
 #[cfg(feature = "tls")]
 pub async fn negotiate_tls<T: AsyncTransport>(
     tcp: T,
     config: &TlsConfig,
 ) -> Result<PgTransport<T>, TransportError> {
+    if config.mode == SslMode::Disable {
+        return Ok(PgTransport::Plain(BufferedTransport::new(tcp)));
+    }
+
     const MAX_SSL_NEGOTIATION_ERROR_LEN: usize = 8 * 1024;
     // Early check: TLS needs current time for certificate validation
     check_time_available()?;
@@ -929,9 +1174,9 @@ pub async fn negotiate_tls<T: AsyncTransport>(
 
     match response[0] {
         b'S' => {
-            let tls_config = build_rustls_config(config)?;
+            let tls_config = get_or_build_rustls_config(config)?;
             let tls = TlsTransport::handshake(tcp, tls_config, &config.server_name).await?;
-            Ok(PgTransport::Tls(BufferedTransport::new(tls)))
+            Ok(PgTransport::Tls(Box::new(tls)))
         }
         b'N' => match config.mode {
             SslMode::Disable => Ok(PgTransport::Plain(BufferedTransport::new(tcp))),
@@ -1027,11 +1272,24 @@ mod tests {
         assert_eq!(SslMode::VerifyFull.to_string(), "verify-full");
     }
 
+    #[test]
+    fn test_tls_config_debug_redacts_client_key() {
+        let cfg = TlsConfig::new(SslMode::VerifyFull, "db.example.com")
+            .client_key(b"SUPER-SECRET-PRIVATE-KEY".to_vec());
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("SUPER-SECRET"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
     #[cfg(feature = "tls")]
     #[test]
     fn test_verification_policy_matrix() {
         let base = TlsConfig::new(SslMode::VerifyFull, "localhost");
 
+        assert_eq!(
+            verification_policy(&TlsConfig::new(SslMode::Prefer, "localhost")),
+            TlsVerificationPolicy::InsecureNoVerify
+        );
         assert_eq!(
             verification_policy(&TlsConfig::new(SslMode::Require, "localhost")),
             TlsVerificationPolicy::InsecureNoVerify
@@ -1050,6 +1308,22 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tls")]
+    #[test]
+    fn test_half_configured_mtls_returns_invalid_config() {
+        let cert_only = TlsConfig::default().client_cert(vec![1, 2, 3]);
+        assert!(matches!(
+            build_rustls_config(&cert_only),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        let key_only = TlsConfig::default().client_key(vec![1, 2, 3]);
+        assert!(matches!(
+            build_rustls_config(&key_only),
+            Err(TransportError::InvalidConfig(_))
+        ));
+    }
+
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-pure"))]
     #[test]
     fn test_default_provider_prefers_post_quantum_kx() {
@@ -1059,6 +1333,15 @@ mod tests {
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
         assert!(build_rustls_config(&TlsConfig::default()).is_ok());
+    }
+
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-pure"))]
+    #[test]
+    fn test_rustls_config_is_cached() {
+        let cfg = TlsConfig::new(SslMode::VerifyFull, "db.example.com");
+        let a = get_or_build_rustls_config(&cfg).unwrap();
+        let b = get_or_build_rustls_config(&cfg).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[cfg(feature = "tls-pure")]
@@ -1086,15 +1369,13 @@ mod tests {
 
     #[test]
     fn test_check_time_available() {
-        // Should succeed on any platform that supports SystemTime::now
         assert!(check_time_available().is_ok());
     }
 
     #[test]
     #[cfg(feature = "tls")]
     fn test_parse_certs_der() {
-        // A minimal invalid DER certificate (just to test the path)
-        let der = vec![0x30, 0x03, 0x01, 0x01, 0xFF]; // SEQUENCE { BOOLEAN TRUE }
+        let der = vec![0x30, 0x03, 0x01, 0x01, 0xFF];
         let certs = parse_certs(&der).unwrap();
         assert_eq!(certs.len(), 1);
     }
@@ -1110,9 +1391,6 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "tls")]
     async fn test_negotiate_tls_server_supports_ssl() {
-        use crate::transport::MockTransport;
-
-        // Server responds with 'S' (supports SSL)
         let mock = MockTransport::new(vec![b'S']);
         let config = TlsConfig {
             mode: SslMode::Require,
@@ -1121,17 +1399,12 @@ mod tests {
             ..Default::default()
         };
 
-        // The handshake will fail because the mock can't provide valid TLS data,
-        // but we can at least verify the SSLRequest was sent correctly.
         let result = negotiate_tls(mock, &config).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_negotiate_tls_server_rejects_ssl() {
-        use crate::transport::MockTransport;
-
-        // Server responds with 'N' (no SSL)
         let mock = MockTransport::new(vec![b'N']);
         let config = TlsConfig {
             mode: SslMode::Disable,
@@ -1146,9 +1419,23 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "tls")]
-    async fn test_negotiate_tls_server_rejects_ssl_require_mode() {
-        use crate::transport::MockTransport;
+    async fn test_negotiate_tls_disable_never_sends_ssl_request() {
+        // Even if the peer would answer 'S', Disable must not negotiate TLS.
+        let mock = MockTransport::new(vec![b'S']);
+        let config = TlsConfig::new(SslMode::Disable, "localhost");
 
+        let pg = negotiate_tls(mock, &config).await.unwrap();
+        assert!(!pg.is_tls());
+        if let PgTransport::Plain(buf) = pg {
+            assert!(buf.inner().written().is_empty());
+        } else {
+            panic!("expected Plain transport");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "tls")]
+    async fn test_negotiate_tls_server_rejects_ssl_require_mode() {
         let mock = MockTransport::new(vec![b'N']);
         let config = TlsConfig {
             mode: SslMode::Require,
@@ -1163,12 +1450,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "tls")]
     async fn test_negotiate_tls_server_sends_error() {
-        use crate::transport::MockTransport;
-
-        // Server sends 'E' + error message
         let mut response = vec![b'E'];
-        response.extend_from_slice(&i32::to_be_bytes(8)); // length = 8
-        response.extend_from_slice(b"M\0test"); // message field
+        response.extend_from_slice(&i32::to_be_bytes(8));
+        response.extend_from_slice(b"M\0test");
 
         let mock = MockTransport::new(response);
         let config = TlsConfig {
@@ -1184,8 +1468,6 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "tls")]
     async fn test_negotiate_tls_unexpected_byte() {
-        use crate::transport::MockTransport;
-
         let mock = MockTransport::new(vec![b'X']);
         let config = TlsConfig {
             mode: SslMode::Require,

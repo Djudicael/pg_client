@@ -4,7 +4,7 @@
 //! ([`TransactionOptions`], [`IsolationLevel`], [`Savepoint`]).
 
 use crate::connection::Connection;
-use crate::error::Result;
+use crate::error::{PgError, Result};
 use crate::query::result::{ExecuteResult, QueryResult};
 
 #[cfg(feature = "tracing")]
@@ -28,10 +28,12 @@ pub use savepoint::Savepoint;
 ///
 /// # Drop behaviour
 ///
-/// `Drop` cannot perform async I/O.  If the transaction is not explicitly
-/// committed or rolled back before it goes out of scope, the connection may
-/// be left in an idle-in-transaction state.  **Always** call `.commit().await`
-/// or `.rollback().await` explicitly.
+/// Because `Drop` cannot perform async I/O, dropping a `Transaction` without
+/// calling [`commit`](Self::commit) or [`rollback`](Self::rollback) marks the
+/// underlying connection for automatic rollback before the next operation (and
+/// prevents a connection pool from returning it cleanly without discarding or
+/// resetting it). Calling `.commit().await` or `.rollback().await` explicitly
+/// is still recommended so locks are released immediately.
 #[non_exhaustive]
 pub struct Transaction<'a> {
     pub(crate) conn: &'a mut Connection,
@@ -49,12 +51,21 @@ impl<'a> Transaction<'a> {
     }
 
     /// Commit the transaction.
+    ///
+    /// Returns an error if the transaction was in an aborted state and
+    /// PostgreSQL rolled it back (`ROLLBACK` command tag) instead of committing.
     #[must_use = "commit errors should be checked"]
     pub async fn commit(mut self) -> Result<()> {
         #[cfg(feature = "tracing")]
         tracing::info!(target: TARGET_TRANSACTION, "COMMIT transaction");
-        self.conn.execute("COMMIT").await?;
+        let res = self.conn.execute("COMMIT").await?;
         self.committed = true;
+        if res.command_tag().as_str().eq_ignore_ascii_case("ROLLBACK") {
+            return Err(PgError::InvalidState(
+                "transaction was in an aborted state and was rolled back instead of committed"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -147,15 +158,22 @@ impl<'a> Transaction<'a> {
 }
 
 impl<'a> Drop for Transaction<'a> {
-    #[allow(clippy::needless_return)]
     fn drop(&mut self) {
-        if self.committed || std::thread::panicking() {
+        if self.committed {
             return;
         }
+        // Always mark the connection so the next operation rolls back the
+        // abandoned transaction (and a pool discards the dirty connection).
+        if !self.conn.is_closed() {
+            self.conn.needs_rollback = true;
+        }
         #[cfg(feature = "tracing")]
-        tracing::warn!(target: TARGET_TRANSACTION, "Transaction dropped without explicit commit/rollback");
-        // Drop cannot be async.  We cannot send ROLLBACK here.
-        // Users must call .commit().await or .rollback().await explicitly.
+        if !std::thread::panicking() {
+            tracing::warn!(
+                target: TARGET_TRANSACTION,
+                "Transaction dropped without explicit commit/rollback; scheduled automatic rollback"
+            );
+        }
     }
 }
 
@@ -249,32 +267,11 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{Codec, ServerParams};
-    use crate::config::Config;
-    use crate::connection::ConnectionState;
     use crate::error::Error;
     use crate::protocol::TransactionStatus;
-    use crate::transport::{BufferedTransport, ClientTransport, MockTransport, PgTransport};
-    use std::collections::VecDeque;
 
     fn make_connection(read_data: Vec<u8>) -> Connection {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(read_data),
-        )));
-        Connection {
-            transport,
-            codec: Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        }
+        Connection::from_mock_data(read_data)
     }
 
     fn build_command_complete_msg(tag: &str) -> Vec<u8> {
@@ -314,12 +311,12 @@ mod tests {
         for (name, type_oid) in fields {
             body.extend_from_slice(name.as_bytes());
             body.push(0);
-            body.extend_from_slice(&0u32.to_be_bytes()); // table_oid
-            body.extend_from_slice(&0i16.to_be_bytes()); // column_id
-            body.extend_from_slice(&type_oid.to_be_bytes()); // type_oid
-            body.extend_from_slice(&(-1i16).to_be_bytes()); // type_size
-            body.extend_from_slice(&(-1i32).to_be_bytes()); // type_modifier
-            body.extend_from_slice(&0i16.to_be_bytes()); // format
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(&0i16.to_be_bytes());
+            body.extend_from_slice(&type_oid.to_be_bytes());
+            body.extend_from_slice(&(-1i16).to_be_bytes());
+            body.extend_from_slice(&(-1i32).to_be_bytes());
+            body.extend_from_slice(&0i16.to_be_bytes());
         }
         let len = (body.len() + 4) as i32;
         buf.extend_from_slice(&len.to_be_bytes());
@@ -397,6 +394,12 @@ mod tests {
     }
 
     #[test]
+    fn test_transaction_options_not_deferrable() {
+        let opts = TransactionOptions::new().deferrable(false);
+        assert_eq!(opts.to_begin_sql(), "BEGIN NOT DEFERRABLE");
+    }
+
+    #[test]
     fn test_transaction_options_read_write() {
         let opts = TransactionOptions::new().read_only(false);
         assert_eq!(opts.to_begin_sql(), "BEGIN READ WRITE");
@@ -418,8 +421,28 @@ mod tests {
         let txn = conn.transaction().await.unwrap();
         assert!(!txn.committed);
         txn.commit().await.unwrap();
-        // After commit txn is consumed; verify connection state
         assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn test_transaction_commit_on_aborted_tx_returns_err() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&build_command_complete_msg("BEGIN"));
+        data.extend_from_slice(&build_ready_for_query(b'T'));
+        data.extend_from_slice(&build_error_response("division by zero"));
+        data.extend_from_slice(&build_ready_for_query(b'E'));
+        // PostgreSQL replies ROLLBACK to COMMIT on an aborted transaction
+        data.extend_from_slice(&build_command_complete_msg("ROLLBACK"));
+        data.extend_from_slice(&build_ready_for_query(b'I'));
+
+        let mut conn = make_connection(data);
+        let mut txn = conn.transaction().await.unwrap();
+        assert!(txn.execute("SELECT 1/0").await.is_err());
+        assert!(txn.is_failed());
+        let err = txn.commit().await.unwrap_err();
+        assert!(matches!(err, PgError::InvalidState(_)));
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert!(!conn.needs_rollback());
     }
 
     #[tokio::test]
@@ -451,12 +474,10 @@ mod tests {
         let mut txn = conn.transaction().await.unwrap();
         assert!(!txn.is_failed());
 
-        // Bad query puts the transaction in failed state
         let err = txn.execute("BAD SQL").await;
         assert!(err.is_err());
         assert!(txn.is_failed());
 
-        // Rolling back should clear the failed state
         txn.rollback().await.unwrap();
         assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
     }
@@ -466,7 +487,6 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&build_command_complete_msg("BEGIN"));
         data.extend_from_slice(&build_ready_for_query(b'T'));
-        // RowDescription + DataRow + CommandComplete + ReadyForQuery for SELECT
         data.extend_from_slice(&build_row_description_msg(&[(
             "val",
             crate::types::INT4_OID,
@@ -534,7 +554,6 @@ mod tests {
             .with_transaction(async |txn| {
                 let qr = txn.query("SELECT 42").await?;
                 let _v: i32 = qr.rows()[0].get(0)?;
-                // Force an error to trigger rollback
                 Err::<i32, Error>(Error::Config("intentional failure".into()))
             })
             .await;
@@ -563,21 +582,44 @@ mod tests {
         txn.commit().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn test_transaction_drop_triggers_rollback_on_next_query() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&build_command_complete_msg("BEGIN"));
+        data.extend_from_slice(&build_ready_for_query(b'T'));
+        // Auto ROLLBACK triggered by next query
+        data.extend_from_slice(&build_command_complete_msg("ROLLBACK"));
+        data.extend_from_slice(&build_ready_for_query(b'I'));
+        data.extend_from_slice(&build_command_complete_msg("SELECT 1"));
+        data.extend_from_slice(&build_ready_for_query(b'I'));
+
+        let mut conn = make_connection(data);
+        {
+            let _txn = conn.transaction().await.unwrap();
+        }
+        assert!(conn.needs_rollback());
+        assert!(!conn.is_clean_for_pool());
+
+        conn.execute("SELECT 1").await.unwrap();
+        assert!(!conn.needs_rollback());
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+    }
+
     #[test]
     fn test_transaction_drop_without_commit_does_not_panic() {
         let mut conn = make_connection(Vec::new());
         let txn = Transaction::new(&mut conn);
         assert!(!txn.committed);
-        drop(txn); // must not panic
+        drop(txn);
+        assert!(conn.needs_rollback());
     }
 
     #[test]
     fn test_transaction_drop_after_commit_is_noop() {
         let mut conn = make_connection(Vec::new());
-        let txn = Transaction::new(&mut conn);
-        // Simulate committed state (normally set by commit())
-        let mut txn = txn;
+        let mut txn = Transaction::new(&mut conn);
         txn.committed = true;
-        drop(txn); // must not panic
+        drop(txn);
+        assert!(!conn.needs_rollback());
     }
 }

@@ -38,9 +38,9 @@ use fallible_iterator::FallibleIterator;
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PgServerError {
-    /// Severity: `ERROR`, `FATAL`, `PANIC`, `WARNING`, `NOTICE`, `DEBUG`, `INFO`, `LOG`.
+    /// Localized severity (`'S'`): `ERROR`, `FATAL`, `PANIC`, `WARNING`, `NOTICE`, `DEBUG`, `INFO`, `LOG` (or translated equivalent).
     pub severity: String,
-    /// Localized severity (PostgreSQL ≥ 9.6).
+    /// Non-localized severity (`'V'`, PostgreSQL ≥ 9.6): always English (`ERROR`, `FATAL`, `PANIC`, etc.).
     pub severity_v: Option<String>,
     /// SQLSTATE error code (e.g., `"23505"` for unique violation).
     pub code: String,
@@ -112,9 +112,7 @@ impl PgServerError {
         let mut fields = Vec::new();
         let mut iter = body.fields();
         while let Some(field) = iter.next()? {
-            let value = std::str::from_utf8(field.value_bytes())
-                .unwrap_or("")
-                .to_string();
+            let value = String::from_utf8_lossy(field.value_bytes()).into_owned();
             fields.push((field.type_(), value));
         }
         Ok(Self::from_fields(fields))
@@ -125,9 +123,7 @@ impl PgServerError {
         let mut fields = Vec::new();
         let mut iter = body.fields();
         while let Some(field) = iter.next()? {
-            let value = std::str::from_utf8(field.value_bytes())
-                .unwrap_or("")
-                .to_string();
+            let value = String::from_utf8_lossy(field.value_bytes()).into_owned();
             fields.push((field.type_(), value));
         }
         Ok(Self::from_fields(fields))
@@ -140,15 +136,16 @@ impl PgServerError {
         &self.code
     }
 
+    /// Returns the canonical (non-localized when available) severity string.
+    fn canonical_severity(&self) -> &str {
+        self.severity_v.as_deref().unwrap_or(self.severity.as_str())
+    }
+
     // =======================================================================
     // SQLSTATE classification helpers
     // =======================================================================
 
     /// Check if the SQLSTATE code belongs to the given 2-character class.
-    ///
-    /// SQLSTATE codes are 5 characters.  The first two characters identify
-    /// the error class.  For example, class `"23"` is integrity constraint
-    /// violations, class `"42"` is syntax error or access violation.
     pub fn is_class(&self, class: &str) -> bool {
         self.code.starts_with(class)
     }
@@ -233,6 +230,16 @@ impl PgServerError {
         self.code == "08001"
     }
 
+    /// Idle in transaction session timeout (`25P03`).
+    pub fn is_idle_in_transaction_timeout(&self) -> bool {
+        self.code == "25P03"
+    }
+
+    /// Too many connections (`53300`).
+    pub fn is_too_many_connections(&self) -> bool {
+        self.code == "53300"
+    }
+
     /// Query canceled (`57014`).
     pub fn is_query_canceled(&self) -> bool {
         self.code == "57014"
@@ -263,16 +270,16 @@ impl PgServerError {
         self.code == "57P05"
     }
 
-    /// Returns `true` if the error severity is `FATAL` or `PANIC`.
+    /// Returns `true` if the non-localized error severity is `FATAL` or `PANIC`.
     pub fn is_fatal(&self) -> bool {
-        self.severity == "FATAL" || self.severity == "PANIC"
+        matches!(self.canonical_severity(), "FATAL" | "PANIC")
     }
 
-    /// Returns `true` if the error severity is `WARNING` or lower
+    /// Returns `true` if the non-localized error severity is `WARNING` or lower
     /// (`NOTICE`, `DEBUG`, `INFO`, `LOG`).
     pub fn is_warning_or_less(&self) -> bool {
         matches!(
-            self.severity.as_str(),
+            self.canonical_severity(),
             "WARNING" | "NOTICE" | "DEBUG" | "INFO" | "LOG"
         )
     }
@@ -422,7 +429,7 @@ mod tests {
             (b'S', "ERROR".to_string()),
             (b'C', "42601".to_string()),
             (b'M', "syntax error".to_string()),
-            (b'X', "unknown field".to_string()), // should be ignored
+            (b'X', "unknown field".to_string()),
         ];
 
         let err = PgServerError::from_fields(fields);
@@ -433,59 +440,46 @@ mod tests {
     fn test_sqlstate_classification() {
         let mut err = PgServerError::default();
 
-        // Unique violation
         err.code = "23505".to_string();
         assert!(err.is_unique_violation());
         assert!(err.is_integrity_constraint_violation());
         assert!(!err.is_syntax_error());
 
-        // Syntax error
         err.code = "42601".to_string();
         assert!(err.is_syntax_error());
         assert!(!err.is_integrity_constraint_violation());
 
-        // Foreign key
         err.code = "23503".to_string();
         assert!(err.is_foreign_key_violation());
 
-        // NOT NULL
         err.code = "23502".to_string();
         assert!(err.is_not_null_violation());
 
-        // Check
         err.code = "23514".to_string();
         assert!(err.is_check_violation());
 
-        // Exclusion
         err.code = "23P01".to_string();
         assert!(err.is_exclusion_violation());
 
-        // Insufficient privilege
         err.code = "42501".to_string();
         assert!(err.is_insufficient_privilege());
 
-        // Undefined table
         err.code = "42P01".to_string();
         assert!(err.is_undefined_table());
 
-        // Undefined column
         err.code = "42703".to_string();
         assert!(err.is_undefined_column());
 
-        // Serialization failure
         err.code = "40001".to_string();
         assert!(err.is_serialization_failure());
 
-        // Deadlock
         err.code = "40P01".to_string();
         assert!(err.is_deadlock_detected());
 
-        // Connection exception
         err.code = "08006".to_string();
         assert!(err.is_connection_exception());
         assert!(err.is_connection_failure());
 
-        // Query canceled
         err.code = "57014".to_string();
         assert!(err.is_query_canceled());
     }
@@ -516,6 +510,16 @@ mod tests {
 
         err.severity = "LOG".to_string();
         assert!(err.is_warning_or_less());
+
+        // Localized 'S' with canonical 'V' should still detect FATAL / WARNING.
+        let localized_fatal = PgServerError::from_fields(vec![
+            (b'S', "SCHWERWIEGEND".to_string()),
+            (b'V', "FATAL".to_string()),
+            (b'C', "57P01".to_string()),
+            (b'M', "admin shutdown".to_string()),
+        ]);
+        assert!(localized_fatal.is_fatal());
+        assert!(!localized_fatal.is_warning_or_less());
     }
 
     #[test]

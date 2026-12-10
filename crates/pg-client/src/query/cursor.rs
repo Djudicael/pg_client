@@ -7,17 +7,24 @@
 //! A [`CursorStream`] wraps a cursor and yields rows one at a time,
 //! automatically fetching the next batch when the current batch is exhausted.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 
 use crate::connection::{Connection, ConnectionState};
 use crate::error::{PgError, PgServerError, Result};
+use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 use crate::query::params::encode_params_text;
+use crate::query::read_row_description;
 use crate::query::result::CommandTag;
 use crate::query::row::{FieldDescription, Row};
-use crate::query::{read_data_row, read_row_description};
-use crate::transport::AsyncTransport;
+
+/// Process-global monotonic portal ID counter.
+static NEXT_PORTAL_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_portal_name() -> String {
+    let id = NEXT_PORTAL_ID.fetch_add(1, Ordering::Relaxed);
+    format!("__pg_portal_{id}")
+}
 
 // ---------------------------------------------------------------------------
 // Cursor
@@ -26,8 +33,11 @@ use crate::transport::AsyncTransport;
 /// A cursor for fetching a large result set in batches.
 ///
 /// Created via [`Connection::query_cursor`]. Each call to [`Cursor::fetch_next`]
-/// returns the next batch of rows. The cursor is automatically closed when
-/// dropped, but explicit [`Cursor::close`] is recommended for clean shutdown.
+/// returns the next batch of rows. Explicit [`Cursor::close`] is recommended so
+/// the portal is closed (and any cursor-owned transaction committed) immediately;
+/// if dropped without calling `close()`, any auto-started transaction is marked
+/// for automatic rollback (or the portal is queued for closing on the next
+/// operation).
 #[non_exhaustive]
 pub struct Cursor<'a> {
     conn: &'a mut Connection,
@@ -35,6 +45,7 @@ pub struct Cursor<'a> {
     columns: Arc<Vec<FieldDescription>>,
     fetch_size: i32,
     done: bool,
+    closed: bool,
     /// Whether this cursor started the transaction and should commit on close.
     owns_transaction: bool,
 }
@@ -45,44 +56,26 @@ impl<'a> Cursor<'a> {
     /// Returns an empty vector when all rows have been consumed.
     #[must_use = "cursor errors should be checked"]
     pub async fn fetch_next(&mut self) -> Result<Vec<Row>> {
-        if self.done {
+        if self.done || self.closed {
             return Ok(Vec::new());
         }
 
         self.conn.transition(ConnectionState::ActiveExtendedQuery)?;
 
-        // Execute portal with limited max_rows
         self.conn
-            .codec
-            .encode_and_write(
-                &mut self.conn.transport,
-                &FrontendMessage::Execute {
-                    portal: self.portal_name.clone(),
-                    max_rows: self.fetch_size,
-                },
-            )
+            .write_msg(&FrontendMessage::Execute {
+                portal: self.portal_name.clone(),
+                max_rows: self.fetch_size,
+            })
             .await?;
 
-        self.conn
-            .codec
-            .encode_and_write(&mut self.conn.transport, &FrontendMessage::Sync)
-            .await?;
-
-        // Flush the batch
-        self.conn
-            .transport
-            .flush()
-            .await
-            .map_err(PgError::Transport)?;
+        self.conn.write_msg(&FrontendMessage::Sync).await?;
+        self.conn.flush_transport().await?;
 
         let mut rows = Vec::new();
 
         loop {
-            let msg = self
-                .conn
-                .codec
-                .read_message(&mut self.conn.transport)
-                .await?;
+            let msg = self.conn.read_msg().await?;
             if self.conn.handle_async_message(&msg) {
                 continue;
             }
@@ -91,26 +84,35 @@ impl<'a> Cursor<'a> {
                     self.columns = Arc::new(read_row_description(body)?);
                 }
                 BackendMessage::DataRow(body) => {
-                    let values = read_data_row(body)?;
-                    rows.push(Row::new(self.columns.clone(), values));
+                    rows.push(Row::from_data_row(self.columns.clone(), body)?);
                 }
-                BackendMessage::CommandComplete(_body) => {
+                BackendMessage::CommandComplete(_) | BackendMessage::EmptyQueryResponse => {
                     self.done = true;
                 }
                 BackendMessage::PortalSuspended => {
                     // More rows available; portal remains open
                 }
                 BackendMessage::ReadyForQuery(body) => {
-                    self.conn.transaction_status = TransactionStatus::from_u8(body.status())
+                    let status = TransactionStatus::from_u8(body.status())
                         .unwrap_or(TransactionStatus::Idle);
-                    self.conn.state = ConnectionState::Idle;
+                    self.conn.on_ready_for_query(status);
                     break;
                 }
                 BackendMessage::ErrorResponse(body) => {
                     let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                     self.conn.read_until_ready().await?;
-                    self.conn.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
+                    let err = PgError::Server(Box::new(server_err));
+                    self.conn.mark_broken_if_needed(&err);
+                    return Err(err);
+                }
+                BackendMessage::CopyInResponse(_) => {
+                    self.conn.health.mark_broken();
+                    self.conn.state = ConnectionState::Closed;
+                    return Err(PgError::Protocol(
+                        crate::protocol::ProtocolError::ProtocolViolation(
+                            "unexpected CopyInResponse during cursor fetch".into(),
+                        ),
+                    ));
                 }
                 _ => {}
             }
@@ -123,73 +125,55 @@ impl<'a> Cursor<'a> {
     ///
     /// If the cursor automatically started a transaction (because no
     /// transaction was active when the cursor was created), the transaction
-    /// is committed.
+    /// is committed (or rolled back if the transaction aborted).
     #[must_use = "cursor close errors should be checked"]
     pub async fn close(mut self) -> Result<()> {
-        self.conn.transition(ConnectionState::ActiveExtendedQuery)?;
-
-        self.conn
-            .codec
-            .encode_and_write(
-                &mut self.conn.transport,
-                &FrontendMessage::Close {
-                    variant: b'P',
-                    name: self.portal_name.clone(),
-                },
-            )
-            .await?;
-
-        self.conn
-            .codec
-            .encode_and_write(&mut self.conn.transport, &FrontendMessage::Sync)
-            .await?;
-
-        // Flush the batch
-        self.conn
-            .transport
-            .flush()
-            .await
-            .map_err(PgError::Transport)?;
-
-        loop {
-            let msg = self
-                .conn
-                .codec
-                .read_message(&mut self.conn.transport)
-                .await?;
-            if self.conn.handle_async_message(&msg) {
-                continue;
-            }
-            match msg {
-                BackendMessage::CloseComplete => {}
-                BackendMessage::ReadyForQuery(body) => {
-                    self.conn.transaction_status = TransactionStatus::from_u8(body.status())
-                        .unwrap_or(TransactionStatus::Idle);
-                    self.conn.state = ConnectionState::Idle;
-                    break;
-                }
-                BackendMessage::ErrorResponse(body) => {
-                    let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
-                    self.conn.read_until_ready().await?;
-                    self.conn.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
-                }
-                _ => {}
-            }
+        if self.closed {
+            return Ok(());
         }
 
-        // Commit the transaction if we started it
+        if !self.portal_name.is_empty() && self.conn.transaction_status != TransactionStatus::Failed
+        {
+            let portal = std::mem::take(&mut self.portal_name);
+            self.conn.close_portal_by_name(&portal).await?;
+        } else {
+            self.portal_name.clear();
+        }
+
         if self.owns_transaction {
-            self.conn.execute("COMMIT").await?;
+            if self.conn.transaction_status == TransactionStatus::Failed {
+                self.conn.rollback_internal().await?;
+            } else if self.conn.transaction_status != TransactionStatus::Idle {
+                self.conn.execute("COMMIT").await?;
+            }
         }
 
         self.done = true;
+        self.closed = true;
         Ok(())
     }
 
     /// Returns true if all rows have been fetched.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+}
+
+impl<'a> Drop for Cursor<'a> {
+    fn drop(&mut self) {
+        if self.closed || self.conn.is_closed() {
+            return;
+        }
+        if self.conn.state() != ConnectionState::Idle {
+            self.conn.needs_recovery = true;
+        }
+        if self.owns_transaction {
+            self.conn.needs_rollback = true;
+        } else if !self.portal_name.is_empty() {
+            self.conn
+                .pending_close_portals
+                .push(std::mem::take(&mut self.portal_name));
+        }
     }
 }
 
@@ -214,14 +198,14 @@ enum CursorStreamState {
 /// a row-by-row iterator interface. When the current batch is exhausted,
 /// it automatically fetches the next batch from the server.
 ///
-/// `CursorStream` borrows the connection mutably. You cannot use the
-/// connection while iterating. When the stream is dropped (or fully consumed),
-/// the connection is available again.
+/// When all rows have been yielded (`next()` returns `Ok(None)`), the portal is
+/// closed automatically and any cursor-owned transaction is committed.
 ///
-/// If the stream is dropped before being fully consumed, the connection is
-/// left in an inconsistent state. The [`Connection::needs_recovery`] flag is
-/// set, and you must call [`Connection::recover`] before using the connection
-/// again.
+/// If the stream is dropped early (for example, by breaking out of a
+/// `while let Some(row) = stream.next().await?` loop), the connection remains
+/// usable without hanging: any cursor-owned transaction is rolled back (or the
+/// portal is closed inside a user transaction) automatically before the next
+/// operation on the connection.
 #[non_exhaustive]
 pub struct CursorStream<'a> {
     conn: &'a mut Connection,
@@ -233,6 +217,8 @@ pub struct CursorStream<'a> {
     buffered_rows: Vec<Row>,
     /// Whether this cursor started the transaction and should commit on close.
     owns_transaction: bool,
+    /// Whether the portal (and owned transaction, if any) has been closed.
+    closed: bool,
 }
 
 impl<'a> CursorStream<'a> {
@@ -252,28 +238,31 @@ impl<'a> CursorStream<'a> {
             state: CursorStreamState::Active,
             buffered_rows: Vec::new(),
             owns_transaction,
+            closed: false,
         }
     }
 
     /// Fetch the next row from the stream.
     ///
     /// Returns `Ok(Some(row))` when a row is available, `Ok(None)` when the
-    /// stream is exhausted, and `Err(...)` on a server or protocol error.
+    /// stream is exhausted (closing the portal and committing any cursor-owned
+    /// transaction), and `Err(...)` on a server or protocol error.
     /// After returning `None` or `Err`, subsequent calls return `None`.
     #[must_use = "cursor stream errors should be checked"]
     pub async fn next(&mut self) -> Result<Option<Row>> {
         loop {
             match self.state {
                 CursorStreamState::Done { .. } | CursorStreamState::Error => {
-                    // Yield any remaining buffered rows before reporting done
                     if let Some(row) = self.buffered_rows.pop() {
                         return Ok(Some(row));
+                    }
+                    if !self.closed {
+                        self.close_portal().await?;
                     }
                     return Ok(None);
                 }
 
                 CursorStreamState::Active => {
-                    // First, yield from the buffer if we have rows from a previous fetch
                     if let Some(row) = self.buffered_rows.pop() {
                         return Ok(Some(row));
                     }
@@ -282,37 +271,26 @@ impl<'a> CursorStream<'a> {
                     self.conn.transition(ConnectionState::ActiveExtendedQuery)?;
 
                     self.conn
-                        .codec
-                        .encode_and_write(
-                            &mut self.conn.transport,
-                            &FrontendMessage::Execute {
-                                portal: self.portal_name.clone(),
-                                max_rows: self.fetch_size,
-                            },
-                        )
+                        .write_msg(&FrontendMessage::Execute {
+                            portal: self.portal_name.clone(),
+                            max_rows: self.fetch_size,
+                        })
                         .await?;
 
-                    self.conn
-                        .codec
-                        .encode_and_write(&mut self.conn.transport, &FrontendMessage::Sync)
-                        .await?;
+                    self.conn.write_msg(&FrontendMessage::Sync).await?;
+                    self.conn.flush_transport().await?;
 
-                    self.conn
-                        .transport
-                        .flush()
-                        .await
-                        .map_err(PgError::Transport)?;
-
-                    // Read the batch response
                     let mut command_tag: Option<CommandTag> = None;
                     let mut rows: Vec<Row> = Vec::new();
 
                     loop {
-                        let msg = self
-                            .conn
-                            .codec
-                            .read_message(&mut self.conn.transport)
-                            .await?;
+                        let msg = match self.conn.read_msg().await {
+                            Ok(m) => m,
+                            Err(e) => {
+                                self.state = CursorStreamState::Error;
+                                return Err(e);
+                            }
+                        };
                         if self.conn.handle_async_message(&msg) {
                             continue;
                         }
@@ -321,57 +299,67 @@ impl<'a> CursorStream<'a> {
                                 self.columns = Arc::new(read_row_description(body)?);
                             }
                             BackendMessage::DataRow(body) => {
-                                let values = read_data_row(body)?;
-                                rows.push(Row::new(self.columns.clone(), values));
+                                rows.push(Row::from_data_row(self.columns.clone(), body)?);
                             }
                             BackendMessage::CommandComplete(body) => {
                                 command_tag =
                                     Some(CommandTag::new(body.tag().unwrap_or("").into()));
                             }
+                            BackendMessage::EmptyQueryResponse => {
+                                command_tag = Some(CommandTag::default());
+                            }
                             BackendMessage::PortalSuspended => {
                                 // More rows available; portal remains open
                             }
                             BackendMessage::ReadyForQuery(body) => {
-                                self.conn.transaction_status =
-                                    TransactionStatus::from_u8(body.status())
-                                        .unwrap_or(TransactionStatus::Idle);
-                                self.conn.state = ConnectionState::Idle;
+                                let status = TransactionStatus::from_u8(body.status())
+                                    .unwrap_or(TransactionStatus::Idle);
+                                self.conn.on_ready_for_query(status);
                                 break;
                             }
                             BackendMessage::ErrorResponse(body) => {
                                 let server_err =
                                     PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                                 self.conn.read_until_ready().await?;
-                                self.conn.state = ConnectionState::Idle;
                                 self.state = CursorStreamState::Error;
-                                return Err(PgError::Server(Box::new(server_err)));
+                                let err = PgError::Server(Box::new(server_err));
+                                self.conn.mark_broken_if_needed(&err);
+                                return Err(err);
+                            }
+                            BackendMessage::CopyInResponse(_) => {
+                                self.state = CursorStreamState::Error;
+                                self.conn.health.mark_broken();
+                                self.conn.state = ConnectionState::Closed;
+                                return Err(PgError::Protocol(
+                                    crate::protocol::ProtocolError::ProtocolViolation(
+                                        "unexpected CopyInResponse during cursor stream fetch"
+                                            .into(),
+                                    ),
+                                ));
                             }
                             _ => {}
                         }
                     }
 
-                    // If CommandComplete was received, all rows are done
                     if let Some(tag) = command_tag {
                         self.state = CursorStreamState::Done { command_tag: tag };
                     }
 
-                    // If no rows were returned and we're not done, loop to fetch again
-                    // (this can happen with PortalSuspended when fetch_size rows were
-                    // already consumed in a previous batch)
                     if rows.is_empty() && !self.is_done() {
                         continue;
                     }
 
-                    // Reverse the buffer so we can pop() from the front efficiently
                     rows.reverse();
                     self.buffered_rows = rows;
 
-                    // Yield the first row from the buffer
                     if let Some(row) = self.buffered_rows.pop() {
                         return Ok(Some(row));
                     }
 
-                    // No rows and done
+                    // Stream is done and yielded all rows; close portal & commit owned tx.
+                    if !self.closed {
+                        self.close_portal().await?;
+                    }
                     return Ok(None);
                 }
             }
@@ -404,99 +392,192 @@ impl<'a> CursorStream<'a> {
     #[must_use = "consume errors should be checked"]
     pub async fn consume(mut self) -> Result<CommandTag> {
         while self.next().await?.is_some() {}
-        self.close_portal().await?;
+        if !self.closed {
+            self.close_portal().await?;
+        }
         match &self.state {
             CursorStreamState::Done { command_tag } => Ok(command_tag.clone()),
             _ => Ok(CommandTag::default()),
         }
     }
 
-    /// Close the portal on the server and commit the transaction if we own it.
+    /// Close the portal on the server and commit (or roll back on error) the
+    /// transaction if we own it.
     async fn close_portal(&mut self) -> Result<()> {
-        if matches!(self.state, CursorStreamState::Done { .. }) {
-            // Already done — just commit if needed
-            if self.owns_transaction {
-                self.conn.execute("COMMIT").await?;
-            }
+        if self.closed {
             return Ok(());
         }
 
-        self.conn.transition(ConnectionState::ActiveExtendedQuery)?;
+        let in_error = matches!(self.state, CursorStreamState::Error);
 
-        self.conn
-            .codec
-            .encode_and_write(
-                &mut self.conn.transport,
-                &FrontendMessage::Close {
-                    variant: b'P',
-                    name: self.portal_name.clone(),
-                },
-            )
-            .await?;
-
-        self.conn
-            .codec
-            .encode_and_write(&mut self.conn.transport, &FrontendMessage::Sync)
-            .await?;
-
-        self.conn
-            .transport
-            .flush()
-            .await
-            .map_err(PgError::Transport)?;
-
-        loop {
-            let msg = self
-                .conn
-                .codec
-                .read_message(&mut self.conn.transport)
-                .await?;
-            if self.conn.handle_async_message(&msg) {
-                continue;
-            }
-            match msg {
-                BackendMessage::CloseComplete => {}
-                BackendMessage::ReadyForQuery(body) => {
-                    self.conn.transaction_status = TransactionStatus::from_u8(body.status())
-                        .unwrap_or(TransactionStatus::Idle);
-                    self.conn.state = ConnectionState::Idle;
-                    break;
-                }
-                BackendMessage::ErrorResponse(body) => {
-                    let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
-                    self.conn.read_until_ready().await?;
-                    self.conn.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
-                }
-                _ => {}
-            }
+        if !self.portal_name.is_empty() && self.conn.transaction_status != TransactionStatus::Failed
+        {
+            let portal = std::mem::take(&mut self.portal_name);
+            self.conn.close_portal_by_name(&portal).await?;
+        } else {
+            self.portal_name.clear();
         }
 
-        // Commit the transaction if we started it
         if self.owns_transaction {
-            self.conn.execute("COMMIT").await?;
+            if in_error || self.conn.transaction_status == TransactionStatus::Failed {
+                if self.conn.transaction_status != TransactionStatus::Idle {
+                    self.conn.rollback_internal().await?;
+                }
+            } else if self.conn.transaction_status != TransactionStatus::Idle {
+                self.conn.execute("COMMIT").await?;
+            }
         }
 
-        self.state = CursorStreamState::Done {
-            command_tag: CommandTag::default(),
-        };
+        self.closed = true;
+        if matches!(self.state, CursorStreamState::Active) {
+            self.state = CursorStreamState::Done {
+                command_tag: CommandTag::default(),
+            };
+        }
         Ok(())
     }
 }
 
 impl<'a> Drop for CursorStream<'a> {
     fn drop(&mut self) {
-        if !self.is_done() {
+        if self.closed || self.conn.is_closed() {
+            return;
+        }
+        // Only mark needs_recovery if a wire exchange was interrupted mid-flight.
+        // Between fetches the connection is Idle with ReadyForQuery already consumed.
+        if self.conn.state() != ConnectionState::Idle {
             self.conn.needs_recovery = true;
+        }
+        if self.owns_transaction {
+            self.conn.needs_rollback = true;
+        } else if !self.portal_name.is_empty() {
+            self.conn
+                .pending_close_portals
+                .push(std::mem::take(&mut self.portal_name));
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Connection method
+// Connection methods
 // ---------------------------------------------------------------------------
 
 impl Connection {
+    async fn open_cursor_portal(
+        &mut self,
+        sql: &str,
+        params: &[&dyn crate::types::ToSql],
+        fetch_size: i32,
+    ) -> Result<(String, Arc<Vec<FieldDescription>>, bool)> {
+        if fetch_size <= 0 {
+            return Err(PgError::Config(format!(
+                "cursor fetch_size must be positive, got {fetch_size}"
+            )));
+        }
+
+        self.ensure_ready().await?;
+        let param_values = encode_params_text(params)?;
+
+        // Named portals only survive within a transaction. Start one if
+        // we're not already in a transaction.
+        let need_transaction = self.transaction_status == TransactionStatus::Idle;
+        if need_transaction {
+            self.execute("BEGIN").await?;
+        }
+
+        let portal_name = next_portal_name();
+
+        let setup_res: Result<Arc<Vec<FieldDescription>>> = async {
+            self.transition(ConnectionState::ActiveExtendedQuery)?;
+
+            self.write_msg(&FrontendMessage::Parse {
+                name: String::new(),
+                sql: sql.to_string(),
+                param_types: vec![],
+            })
+            .await?;
+
+            self.write_msg(&FrontendMessage::Bind {
+                portal: portal_name.clone(),
+                statement: String::new(),
+                param_formats: vec![crate::protocol::FormatCode::Text],
+                params: param_values,
+                result_formats: vec![crate::protocol::FormatCode::Binary],
+            })
+            .await?;
+
+            self.write_msg(&FrontendMessage::Describe {
+                variant: b'P',
+                name: portal_name.clone(),
+            })
+            .await?;
+
+            self.write_msg(&FrontendMessage::Sync).await?;
+            self.flush_transport().await?;
+
+            let mut columns: Option<Arc<Vec<FieldDescription>>> = None;
+
+            loop {
+                let msg = self.read_msg().await?;
+                if self.handle_async_message(&msg) {
+                    continue;
+                }
+                match msg {
+                    BackendMessage::ParseComplete => {}
+                    BackendMessage::BindComplete => {}
+                    BackendMessage::NoData => {}
+                    BackendMessage::RowDescription(body) => {
+                        columns = Some(Arc::new(read_row_description(body)?));
+                    }
+                    BackendMessage::ReadyForQuery(body) => {
+                        let status = TransactionStatus::from_u8(body.status())
+                            .unwrap_or(TransactionStatus::Idle);
+                        self.on_ready_for_query(status);
+                        break;
+                    }
+                    BackendMessage::ErrorResponse(body) => {
+                        let server_err =
+                            PgServerError::from_error_body(&body).map_err(PgError::Io)?;
+                        self.read_until_ready().await?;
+                        let err = PgError::Server(Box::new(server_err));
+                        self.mark_broken_if_needed(&err);
+                        return Err(err);
+                    }
+                    BackendMessage::CopyInResponse(_) => {
+                        self.health.mark_broken();
+                        self.state = ConnectionState::Closed;
+                        return Err(PgError::Protocol(
+                            crate::protocol::ProtocolError::ProtocolViolation(
+                                "unexpected CopyInResponse while opening cursor".into(),
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(columns.unwrap_or_default())
+        }
+        .await;
+
+        match setup_res {
+            Ok(columns) => Ok((portal_name, columns, need_transaction)),
+            Err(err) => {
+                // Clean up the auto-started transaction so it never leaks.
+                if need_transaction && !self.is_closed() {
+                    if self.state == ConnectionState::Idle
+                        && self.transaction_status != TransactionStatus::Idle
+                    {
+                        let _ = self.rollback_internal().await;
+                    } else if self.transaction_status != TransactionStatus::Idle {
+                        self.needs_rollback = true;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Open a cursor for a parameterized query.
     ///
     /// The query is parsed and bound to a named portal. The first batch of
@@ -505,7 +586,8 @@ impl Connection {
     /// **Important:** Named portals only survive within a transaction
     /// block. If no transaction is active, this method automatically
     /// begins one so the portal remains valid across `fetch_next` calls.
-    /// The transaction is committed when the cursor is closed.
+    /// The transaction is committed when [`Cursor::close`] is called, or rolled
+    /// back automatically if the cursor is dropped early.
     #[must_use = "cursor errors should be checked"]
     pub async fn query_cursor(
         &mut self,
@@ -513,104 +595,16 @@ impl Connection {
         params: &[&dyn crate::types::ToSql],
         fetch_size: i32,
     ) -> Result<Cursor<'_>> {
-        // Named portals only survive within a transaction. Start one if
-        // we're not already in a transaction.
-        let need_transaction = self.transaction_status == crate::protocol::TransactionStatus::Idle;
-        if need_transaction {
-            // Use simple query for BEGIN — it's a single statement with no params
-            self.query("BEGIN").await?;
-        }
-
-        self.transition(ConnectionState::ActiveExtendedQuery)?;
-
-        let param_values = encode_params_text(params)?;
-        let portal_name = format!("__pg_portal_{}", self.statement_counter);
-        self.statement_counter += 1;
-
-        // Parse (unnamed statement)
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Parse {
-                    name: String::new(),
-                    sql: sql.to_string(),
-                    param_types: vec![],
-                },
-            )
-            .await?;
-
-        // Bind (named portal)
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Bind {
-                    portal: portal_name.clone(),
-                    statement: String::new(),
-                    param_formats: vec![crate::protocol::FormatCode::Text],
-                    params: param_values,
-                    result_formats: vec![crate::protocol::FormatCode::Binary],
-                },
-            )
-            .await?;
-
-        // Describe the named portal so the server sends RowDescription
-        // (or NoData for non-SELECT statements).
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Describe {
-                    variant: b'P',
-                    name: portal_name.clone(),
-                },
-            )
-            .await?;
-
-        // Sync to complete the sub-protocol
-        self.codec
-            .encode_and_write(&mut self.transport, &FrontendMessage::Sync)
-            .await?;
-
-        // Flush the batch
-        self.transport.flush().await.map_err(PgError::Transport)?;
-
-        let mut columns: Option<Arc<Vec<FieldDescription>>> = None;
-
-        loop {
-            let msg = self.codec.read_message(&mut self.transport).await?;
-            if self.handle_async_message(&msg) {
-                continue;
-            }
-            match msg {
-                BackendMessage::ParseComplete => {}
-                BackendMessage::BindComplete => {}
-                BackendMessage::NoData => {
-                    // Non-SELECT query opened as cursor
-                }
-                BackendMessage::RowDescription(body) => {
-                    columns = Some(Arc::new(read_row_description(body)?));
-                }
-                BackendMessage::ReadyForQuery(body) => {
-                    self.transaction_status = TransactionStatus::from_u8(body.status())
-                        .unwrap_or(TransactionStatus::Idle);
-                    self.state = ConnectionState::Idle;
-                    break;
-                }
-                BackendMessage::ErrorResponse(body) => {
-                    let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
-                    self.read_until_ready().await?;
-                    self.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
-                }
-                _ => {}
-            }
-        }
+        let (portal_name, columns, need_transaction) =
+            self.open_cursor_portal(sql, params, fetch_size).await?;
 
         Ok(Cursor {
             conn: self,
             portal_name,
-            columns: columns.unwrap_or_default(),
+            columns,
             fetch_size,
             done: false,
+            closed: false,
             owns_transaction: need_transaction,
         })
     }
@@ -624,20 +618,8 @@ impl Connection {
     /// **Important:** Named portals only survive within a transaction
     /// block. If no transaction is active, this method automatically
     /// begins one so the portal remains valid. The transaction is committed
-    /// when the stream is fully consumed or closed.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let mut stream = conn.query_cursor_stream(
-    ///     "SELECT id, name FROM users WHERE active = $1",
-    ///     &[&true],
-    ///     100, // fetch 100 rows at a time
-    /// ).await?;
-    /// while let Some(row) = stream.next().await? {
-    ///     let id: i32 = row.get(0)?;
-    /// }
-    /// ```
+    /// when the stream finishes (`next()` returns `Ok(None)`) or `consume()`
+    /// completes, and rolled back automatically if dropped early.
     #[must_use = "cursor stream errors should be checked"]
     pub async fn query_cursor_stream(
         &mut self,
@@ -645,103 +627,215 @@ impl Connection {
         params: &[&dyn crate::types::ToSql],
         fetch_size: i32,
     ) -> Result<CursorStream<'_>> {
-        // Named portals only survive within a transaction. Start one if
-        // we're not already in a transaction.
-        let need_transaction = self.transaction_status == crate::protocol::TransactionStatus::Idle;
-        if need_transaction {
-            self.query("BEGIN").await?;
-        }
-
-        self.transition(ConnectionState::ActiveExtendedQuery)?;
-
-        let param_values = encode_params_text(params)?;
-        let portal_name = format!("__pg_portal_{}", self.statement_counter);
-        self.statement_counter += 1;
-
-        // Parse (unnamed statement)
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Parse {
-                    name: String::new(),
-                    sql: sql.to_string(),
-                    param_types: vec![],
-                },
-            )
-            .await?;
-
-        // Bind (named portal)
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Bind {
-                    portal: portal_name.clone(),
-                    statement: String::new(),
-                    param_formats: vec![crate::protocol::FormatCode::Text],
-                    params: param_values,
-                    result_formats: vec![crate::protocol::FormatCode::Binary],
-                },
-            )
-            .await?;
-
-        // Describe the named portal so the server sends RowDescription
-        // (or NoData for non-SELECT statements).
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Describe {
-                    variant: b'P',
-                    name: portal_name.clone(),
-                },
-            )
-            .await?;
-
-        // Sync to complete the sub-protocol
-        self.codec
-            .encode_and_write(&mut self.transport, &FrontendMessage::Sync)
-            .await?;
-
-        // Flush the batch
-        self.transport.flush().await.map_err(PgError::Transport)?;
-
-        let mut columns: Option<Arc<Vec<FieldDescription>>> = None;
-
-        loop {
-            let msg = self.codec.read_message(&mut self.transport).await?;
-            if self.handle_async_message(&msg) {
-                continue;
-            }
-            match msg {
-                BackendMessage::ParseComplete => {}
-                BackendMessage::BindComplete => {}
-                BackendMessage::NoData => {
-                    // Non-SELECT query opened as cursor
-                }
-                BackendMessage::RowDescription(body) => {
-                    columns = Some(Arc::new(read_row_description(body)?));
-                }
-                BackendMessage::ReadyForQuery(body) => {
-                    self.transaction_status = TransactionStatus::from_u8(body.status())
-                        .unwrap_or(TransactionStatus::Idle);
-                    self.state = ConnectionState::Idle;
-                    break;
-                }
-                BackendMessage::ErrorResponse(body) => {
-                    let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
-                    self.read_until_ready().await?;
-                    self.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
-                }
-                _ => {}
-            }
-        }
+        let (portal_name, columns, need_transaction) =
+            self.open_cursor_portal(sql, params, fetch_size).await?;
 
         Ok(CursorStream::new(
             self,
             portal_name,
-            columns.unwrap_or_default(),
+            columns,
             fetch_size,
             need_transaction,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_command_complete(tag: &str) -> Vec<u8> {
+        let mut buf = vec![b'C'];
+        let mut body = Vec::new();
+        body.extend_from_slice(tag.as_bytes());
+        body.push(0);
+        buf.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    fn build_ready(status: u8) -> Vec<u8> {
+        vec![b'Z', 0, 0, 0, 5, status]
+    }
+
+    fn build_row_desc(name: &str, oid: u32) -> Vec<u8> {
+        let mut buf = vec![b'T'];
+        let mut body = Vec::new();
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&oid.to_be_bytes());
+        body.extend_from_slice(&(-1i16).to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        buf.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    fn build_data_row(val: &str) -> Vec<u8> {
+        let mut buf = vec![b'D'];
+        let mut body = Vec::new();
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(&(val.len() as i32).to_be_bytes());
+        body.extend_from_slice(val.as_bytes());
+        buf.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    fn build_error(code: &str, msg: &str) -> Vec<u8> {
+        let mut buf = vec![b'E'];
+        let mut body = Vec::new();
+        body.push(b'S');
+        body.extend_from_slice(b"ERROR\0");
+        body.push(b'C');
+        body.extend_from_slice(code.as_bytes());
+        body.push(0);
+        body.push(b'M');
+        body.extend_from_slice(msg.as_bytes());
+        body.push(0);
+        body.push(0);
+        buf.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    #[tokio::test]
+    async fn test_cursor_stream_drop_between_fetches_does_not_set_needs_recovery_and_rolls_back() {
+        let mut data = Vec::new();
+        // 1. BEGIN
+        data.extend_from_slice(&build_command_complete("BEGIN"));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 2. Parse/Bind/Describe/Sync
+        data.extend_from_slice(&[b'1', 0, 0, 0, 4]); // ParseComplete
+        data.extend_from_slice(&[b'2', 0, 0, 0, 4]); // BindComplete
+        data.extend_from_slice(&build_row_desc("v", crate::types::INT4_OID));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 3. First fetch (PortalSuspended)
+        data.extend_from_slice(&build_data_row("1"));
+        data.extend_from_slice(&[b's', 0, 0, 0, 4]); // PortalSuspended
+        data.extend_from_slice(&build_ready(b'T'));
+        // 4. Subsequent ROLLBACK + next query after dropping CursorStream early
+        data.extend_from_slice(&build_command_complete("ROLLBACK"));
+        data.extend_from_slice(&build_ready(b'I'));
+        data.extend_from_slice(&build_row_desc("v", crate::types::INT4_OID));
+        data.extend_from_slice(&build_data_row("42"));
+        data.extend_from_slice(&build_command_complete("SELECT 1"));
+        data.extend_from_slice(&build_ready(b'I'));
+
+        let mut conn = Connection::from_mock_data(data);
+        {
+            let mut stream = conn
+                .query_cursor_stream("SELECT v FROM t", &[], 1)
+                .await
+                .unwrap();
+            let row = stream.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<i32>(0).unwrap(), 1);
+            // Break out early and drop stream
+        }
+
+        // Between fetches conn was Idle: must NOT set needs_recovery (which would hang)!
+        assert!(!conn.needs_recovery());
+        // Owned transaction was not committed: must schedule rollback!
+        assert!(conn.needs_rollback());
+        assert!(!conn.is_clean_for_pool());
+
+        // Next query automatically rolls back the leaked transaction and succeeds cleanly.
+        let res = conn.query("SELECT 42").await.unwrap();
+        assert_eq!(res.rows()[0].get::<i32>(0).unwrap(), 42);
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert!(!conn.needs_rollback());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_stream_next_to_eof_commits_owned_transaction() {
+        let mut data = Vec::new();
+        // 1. BEGIN
+        data.extend_from_slice(&build_command_complete("BEGIN"));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 2. Parse/Bind/Describe/Sync
+        data.extend_from_slice(&[b'1', 0, 0, 0, 4]);
+        data.extend_from_slice(&[b'2', 0, 0, 0, 4]);
+        data.extend_from_slice(&build_row_desc("v", crate::types::INT4_OID));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 3. Single fetch returns 1 row + CommandComplete
+        data.extend_from_slice(&build_data_row("7"));
+        data.extend_from_slice(&build_command_complete("SELECT 1"));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 4. Auto Close 'P' + Sync
+        data.extend_from_slice(&[b'3', 0, 0, 0, 4]); // CloseComplete
+        data.extend_from_slice(&build_ready(b'T'));
+        // 5. Auto COMMIT
+        data.extend_from_slice(&build_command_complete("COMMIT"));
+        data.extend_from_slice(&build_ready(b'I'));
+
+        let mut conn = Connection::from_mock_data(data);
+        let mut values = Vec::new();
+        {
+            let mut stream = conn
+                .query_cursor_stream("SELECT v FROM t", &[], 10)
+                .await
+                .unwrap();
+            while let Some(row) = stream.next().await.unwrap() {
+                values.push(row.get::<i32>(0).unwrap());
+            }
+        }
+        assert_eq!(values, vec![7]);
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert!(!conn.needs_rollback());
+        assert!(!conn.needs_recovery());
+        assert!(conn.is_clean_for_pool());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_open_error_rolls_back_auto_begin() {
+        let mut data = Vec::new();
+        // 1. BEGIN succeeds
+        data.extend_from_slice(&build_command_complete("BEGIN"));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 2. Parse fails with syntax error
+        data.extend_from_slice(&build_error("42601", "syntax error"));
+        data.extend_from_slice(&build_ready(b'E'));
+        // 3. Automatic ROLLBACK
+        data.extend_from_slice(&build_command_complete("ROLLBACK"));
+        data.extend_from_slice(&build_ready(b'I'));
+
+        let mut conn = Connection::from_mock_data(data);
+        let res = conn.query_cursor("BAD SQL", &[], 10).await;
+        assert!(res.is_err());
+        drop(res);
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert!(conn.is_clean_for_pool());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_drop_schedules_rollback() {
+        let mut data = Vec::new();
+        // 1. BEGIN
+        data.extend_from_slice(&build_command_complete("BEGIN"));
+        data.extend_from_slice(&build_ready(b'T'));
+        // 2. Parse/Bind/Describe/Sync
+        data.extend_from_slice(&[b'1', 0, 0, 0, 4]);
+        data.extend_from_slice(&[b'2', 0, 0, 0, 4]);
+        data.extend_from_slice(&build_row_desc("v", crate::types::INT4_OID));
+        data.extend_from_slice(&build_ready(b'T'));
+
+        let mut conn = Connection::from_mock_data(data);
+        {
+            let _cursor = conn.query_cursor("SELECT 1", &[], 10).await.unwrap();
+        }
+        assert!(conn.needs_rollback());
+        assert!(!conn.needs_recovery());
+    }
+
+    #[tokio::test]
+    async fn test_cursor_rejects_non_positive_fetch_size() {
+        let mut conn = Connection::from_mock_data(Vec::new());
+        let err = conn.query_cursor("SELECT 1", &[], 0).await.err().unwrap();
+        assert!(matches!(err, PgError::Config(_)));
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
     }
 }

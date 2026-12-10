@@ -3045,3 +3045,371 @@ async fn test_jsonb_with_postgres() {
 
     conn.close().await.expect("close should succeed");
 }
+
+// ============================================================================
+// Review regression E2E tests against real PostgreSQL
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_tls_large_payload_and_result_with_postgres() {
+    let container = get_ssl_container().await;
+    let config = make_config(container, true);
+
+    timeout(Duration::from_secs(30), async {
+        let mut conn = wasi_pg_client::Connection::connect(&config)
+            .await
+            .expect("TLS connect should succeed");
+        assert!(conn.is_tls());
+
+        // 1. Bind a 256 KiB bytea parameter over TLS (> 64 KiB rustls write buffer limit)
+        //    and read the 256 KiB result back over TLS (> 4 KiB rustls READ_SIZE).
+        let payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 29 + 7) & 0xFF) as u8)
+            .collect();
+        let res = conn
+            .query_params("SELECT $1::bytea", &[&payload])
+            .await
+            .expect("256 KiB TLS bind & read should succeed");
+        assert_eq!(res.len(), 1);
+        let echoed: Vec<u8> = res.rows()[0].get(0).expect("decode 256 KiB bytea");
+        assert_eq!(echoed, payload);
+
+        // 2. Send a > 128 KiB single CopyIn chunk over TLS.
+        conn.execute("CREATE TEMP TABLE tls_big_copy (v TEXT)")
+            .await
+            .expect("create temp table");
+        let line = format!("{}\n", "A".repeat(1024));
+        let big_chunk = line.repeat(200); // ~200 KiB in a single write
+        let mut copy_in = conn
+            .copy_in("COPY tls_big_copy FROM STDIN")
+            .await
+            .expect("start copy_in");
+        copy_in
+            .write(big_chunk.as_bytes())
+            .await
+            .expect("200 KiB TLS copy_in write should not spin");
+        let rows = copy_in.finish().await.expect("copy_in finish");
+        assert_eq!(rows, 200);
+
+        let count_res = conn
+            .query("SELECT count(*)::int4 FROM tls_big_copy")
+            .await
+            .expect("count rows");
+        let count: i32 = count_res.rows()[0].get(0).unwrap();
+        assert_eq!(count, 200);
+
+        conn.close().await.expect("close");
+    })
+    .await
+    .expect("large TLS E2E test must not hang or spin");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_cursor_drop_and_eof_cleanup_with_postgres() {
+    let container = get_plain_container().await;
+    let config = make_config(container, false);
+
+    timeout(Duration::from_secs(20), async {
+        let mut conn = wasi_pg_client::Connection::connect(&config)
+            .await
+            .expect("connect");
+
+        // 1. CursorStream iterated to EOF via next() must commit its auto-started tx.
+        {
+            let mut stream = conn
+                .query_cursor_stream("SELECT generate_series(1, 5)::int4", &[], 2)
+                .await
+                .expect("open cursor stream");
+            let mut count = 0usize;
+            while let Some(_row) = stream.next().await.expect("next row") {
+                count += 1;
+            }
+            assert_eq!(count, 5);
+        }
+        assert_eq!(
+            conn.transaction_status(),
+            wasi_pg_client::TransactionStatus::Idle,
+            "CursorStream iterated to EOF must not leak open transaction"
+        );
+
+        // 2. Dropping a CursorStream early (breaking out of while let) must NOT hang
+        //    the next query and must roll back its auto-started transaction.
+        {
+            let mut stream = conn
+                .query_cursor_stream("SELECT generate_series(1, 50)::int4", &[], 5)
+                .await
+                .expect("open cursor stream 2");
+            let first = stream.next().await.expect("first row");
+            assert!(first.is_some());
+            // Break out early -> Drop runs between fetches while connection is Idle.
+        }
+        let after = conn
+            .query("SELECT 42::int4")
+            .await
+            .expect("query after early CursorStream drop must not hang");
+        assert_eq!(after.rows()[0].get::<i32>(0).unwrap(), 42);
+        assert_eq!(
+            conn.transaction_status(),
+            wasi_pg_client::TransactionStatus::Idle
+        );
+
+        // 3. Dropping a Cursor without close() must roll back its auto-started transaction.
+        {
+            let mut cursor = conn
+                .query_cursor("SELECT generate_series(1, 20)::int4", &[], 5)
+                .await
+                .expect("open cursor");
+            let batch = cursor.fetch_next().await.expect("batch");
+            assert_eq!(batch.len(), 5);
+            // Drop without calling cursor.close().await
+        }
+        let after2 = conn
+            .query("SELECT 7::int4")
+            .await
+            .expect("query after Cursor drop should succeed");
+        assert_eq!(after2.rows()[0].get::<i32>(0).unwrap(), 7);
+        assert_eq!(
+            conn.transaction_status(),
+            wasi_pg_client::TransactionStatus::Idle
+        );
+
+        conn.close().await.expect("close");
+    })
+    .await
+    .expect("cursor cleanup E2E test must not hang");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_set_param_preserves_backslashes_with_postgres() {
+    let container = get_plain_container().await;
+    let config = make_config(container, false);
+
+    let mut conn = wasi_pg_client::Connection::connect(&config)
+        .await
+        .expect("connect");
+
+    let expected = r"app\with\backslashes'and'quotes";
+    conn.set_param("application_name", expected)
+        .await
+        .expect("set_param should succeed");
+
+    let res = conn
+        .query("SHOW application_name")
+        .await
+        .expect("SHOW application_name");
+    let actual: String = res.rows()[0].get(0).expect("decode application_name");
+    assert_eq!(actual, expected);
+
+    conn.close().await.expect("close");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_prepare_cached_and_cross_connection_guard_with_postgres() {
+    let container = get_plain_container().await;
+    let config = make_config(container, false);
+
+    let mut conn_a = wasi_pg_client::Connection::connect(&config)
+        .await
+        .expect("connect A");
+    let mut conn_b = wasi_pg_client::Connection::connect(&config)
+        .await
+        .expect("connect B");
+
+    let stmt_a1 = conn_a
+        .prepare_cached("SELECT $1::int4 + 1")
+        .await
+        .expect("prepare_cached A1");
+    let stmt_a2 = conn_a
+        .prepare_cached("SELECT $1::int4 + 1")
+        .await
+        .expect("prepare_cached A2 (cache hit)");
+    assert_eq!(stmt_a1.name(), stmt_a2.name());
+
+    let stmt_b = conn_b
+        .prepare_cached("SELECT $1::int4 + 100")
+        .await
+        .expect("prepare_cached B");
+    assert_ne!(
+        stmt_a1.name(),
+        stmt_b.name(),
+        "global statement names must not collide across connections"
+    );
+
+    // Executing conn_a's statement on conn_b must be rejected instead of running wrong query.
+    let err = conn_b
+        .query_prepared(&stmt_a1, &[&5i32])
+        .await
+        .expect_err("cross-connection prepared statement must fail");
+    assert!(matches!(err, wasi_pg_client::PgError::InvalidState(_)));
+
+    // Executing each statement on its own connection works properly.
+    let ra = conn_a.query_prepared(&stmt_a1, &[&5i32]).await.unwrap();
+    let rb = conn_b.query_prepared(&stmt_b, &[&5i32]).await.unwrap();
+    assert_eq!(ra.rows()[0].get::<i32>(0).unwrap(), 6);
+    assert_eq!(rb.rows()[0].get::<i32>(0).unwrap(), 105);
+
+    conn_a.close().await.expect("close A");
+    conn_b.close().await.expect("close B");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_transaction_drop_rollback_and_aborted_commit_with_postgres() {
+    let container = get_plain_container().await;
+    let config = make_config(container, false);
+
+    let mut conn = wasi_pg_client::Connection::connect(&config)
+        .await
+        .expect("connect");
+
+    conn.execute("CREATE TEMP TABLE tx_drop_test (id INT PRIMARY KEY)")
+        .await
+        .expect("create temp table");
+
+    // 1. Dropping an uncommitted Transaction must roll back on next operation.
+    {
+        let mut tx = conn.transaction().await.expect("begin tx");
+        tx.execute("INSERT INTO tx_drop_test (id) VALUES (1)")
+            .await
+            .expect("insert in tx");
+        // Drop without commit() or rollback()
+    }
+
+    let res = conn
+        .query("SELECT count(*)::int4 FROM tx_drop_test")
+        .await
+        .expect("select after dropped tx");
+    assert_eq!(
+        res.rows()[0].get::<i32>(0).unwrap(),
+        0,
+        "dropped transaction must have rolled back uncommitted insert"
+    );
+    assert_eq!(
+        conn.transaction_status(),
+        wasi_pg_client::TransactionStatus::Idle
+    );
+
+    // 2. commit() on an aborted transaction must return Err, not Ok.
+    {
+        let mut tx = conn.transaction().await.expect("begin aborted tx");
+        let _ = tx.execute("SELECT * FROM nonexistent_table_xyz_123").await;
+        let commit_res = tx.commit().await;
+        assert!(
+            commit_res.is_err(),
+            "commit() on aborted transaction must return Err"
+        );
+    }
+    assert_eq!(
+        conn.transaction_status(),
+        wasi_pg_client::TransactionStatus::Idle
+    );
+
+    conn.close().await.expect("close");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_copy_out_escapes_null_and_csv_quoted_newlines_with_postgres() {
+    let container = get_plain_container().await;
+    let config = make_config(container, false);
+
+    let mut conn = wasi_pg_client::Connection::connect(&config)
+        .await
+        .expect("connect");
+
+    conn.execute("CREATE TEMP TABLE copy_edge_test (id INT, val TEXT)")
+        .await
+        .expect("create temp table");
+    conn.execute_params(
+        "INSERT INTO copy_edge_test VALUES (1, NULL), (2, $1), (3, $2)",
+        &[&r"\N", &"line1\nline2\twith\\slash"],
+    )
+    .await
+    .expect("insert edge cases");
+
+    // 1. Text COPY OUT with for_each_row_with_null
+    let mut text_rows: Vec<(Option<String>, Option<String>)> = Vec::new();
+    {
+        let mut copy_out = conn
+            .copy_out("COPY (SELECT id, val FROM copy_edge_test ORDER BY id) TO STDOUT")
+            .await
+            .expect("copy_out text");
+        copy_out
+            .for_each_row_with_null(|cols| {
+                text_rows.push((cols[0].map(str::to_string), cols[1].map(str::to_string)));
+                Ok(())
+            })
+            .await
+            .expect("for_each_row_with_null");
+    }
+    assert_eq!(
+        text_rows,
+        vec![
+            (Some("1".into()), None),
+            (Some("2".into()), Some(r"\N".into())),
+            (Some("3".into()), Some("line1\nline2\twith\\slash".into())),
+        ]
+    );
+
+    // 2. CSV COPY OUT with quoted newlines via for_each_csv_row
+    let mut csv_rows: Vec<Vec<String>> = Vec::new();
+    {
+        let mut copy_out = conn
+            .copy_out(
+                "COPY (SELECT id, val FROM copy_edge_test WHERE id = 3) TO STDOUT WITH (FORMAT csv)",
+            )
+            .await
+            .expect("copy_out csv");
+        copy_out
+            .for_each_csv_row(',', '"', |cols| {
+                csv_rows.push(cols.to_vec());
+                Ok(())
+            })
+            .await
+            .expect("for_each_csv_row");
+    }
+    assert_eq!(
+        csv_rows,
+        vec![vec![
+            "3".to_string(),
+            "line1\nline2\twith\\slash".to_string()
+        ]]
+    );
+
+    conn.close().await.expect("close");
+}
+
+#[tokio::test]
+#[ignore = "e2e test: requires podman (or docker)"]
+async fn test_max_message_size_configurable_with_postgres() {
+    let container = get_plain_container().await;
+
+    // 1. With max_message_size(16 MiB), a 9 MiB field succeeds.
+    let big_config = make_config(container, false).max_message_size(16 * 1024 * 1024);
+    let mut conn = wasi_pg_client::Connection::connect(&big_config)
+        .await
+        .expect("connect with 16 MiB limit");
+    let res = conn
+        .query("SELECT repeat('x', 9 * 1024 * 1024)")
+        .await
+        .expect("9 MiB row should succeed with 16 MiB limit");
+    let s: String = res.rows()[0].get(0).unwrap();
+    assert_eq!(s.len(), 9 * 1024 * 1024);
+    conn.close().await.expect("close");
+
+    // 2. With default 8 MiB limit, the same 9 MiB row fails cleanly and marks connection broken.
+    let default_config = make_config(container, false);
+    let mut conn2 = wasi_pg_client::Connection::connect(&default_config)
+        .await
+        .expect("connect with default 8 MiB limit");
+    let err = conn2
+        .query("SELECT repeat('x', 9 * 1024 * 1024)")
+        .await
+        .expect_err("9 MiB row should exceed default 8 MiB limit");
+    assert!(err.is_connection_broken());
+    assert!(!conn2.is_healthy());
+}

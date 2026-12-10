@@ -13,12 +13,15 @@
 //! cancel_token.cancel().await?;
 //! ```
 
+use std::fmt;
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::protocol::FrontendMessage;
 
 use crate::auth::Codec;
-use crate::config::Config;
+use crate::config::{zeroize_bytes, Config};
 use crate::error::{Error, PgError, Result};
 use crate::transport::{AsyncTransport, SslMode};
 
@@ -31,24 +34,12 @@ use crate::tracing_ext::TARGET_CANCEL;
 
 /// A token that can be used to cancel a running query on a connection.
 ///
-/// The token contains the host, port, process ID, and secret key needed
-/// to send an out-of-band cancellation request. It can be cloned and sent
-/// to another task or thread.
+/// The token contains the host, port, process ID, secret key, and TLS
+/// configuration needed to send an out-of-band cancellation request. It can be
+/// cloned and sent to another task or thread.
 ///
-/// # Example
-/// ```ignore
-/// let token = conn.cancel_token();
-///
-/// // Spawn a task that will cancel the query after 5 seconds
-/// tokio::spawn(async move {
-///     tokio::time::sleep(Duration::from_secs(5)).await;
-///     token.cancel().await.unwrap();
-/// });
-///
-/// // This long-running query will be cancelled
-/// conn.query("SELECT pg_sleep(60)").await?;
-/// ```
-#[derive(Debug, Clone)]
+/// Sensitive fields (`secret_key`, `client_key`) are redacted from `Debug` output.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct CancelToken {
     /// Hostname or IP address of the PostgreSQL server.
@@ -63,13 +54,79 @@ pub struct CancelToken {
     pub(crate) ssl_mode: SslMode,
     /// Whether to accept invalid TLS certificates.
     pub(crate) accept_invalid_certs: bool,
+    /// Optional custom root CA certificate(s) in PEM or DER format.
+    pub(crate) ca_cert: Option<Vec<u8>>,
+    /// Optional client certificate chain in PEM or DER format (for mTLS).
+    pub(crate) client_cert: Option<Vec<u8>>,
+    /// Optional client private key in PEM or DER format (for mTLS).
+    pub(crate) client_key: Option<Vec<u8>>,
+    /// Optional custom rustls crypto provider.
+    #[cfg(feature = "tls")]
+    pub(crate) crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CancelToken");
+        s.field("host", &self.host)
+            .field("port", &self.port)
+            .field("process_id", &self.process_id)
+            .field("secret_key", &"[REDACTED]")
+            .field("ssl_mode", &self.ssl_mode)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field(
+                "ca_cert",
+                &self
+                    .ca_cert
+                    .as_ref()
+                    .map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field(
+                "client_cert",
+                &self
+                    .client_cert
+                    .as_ref()
+                    .map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "[REDACTED]"),
+            );
+        #[cfg(feature = "tls")]
+        s.field(
+            "crypto_provider",
+            &self.crypto_provider.as_ref().map(|_| "<custom>"),
+        );
+        s.finish()
+    }
+}
+
+impl Drop for CancelToken {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.client_key {
+            zeroize_bytes(key.as_mut_slice());
+        }
+    }
 }
 
 impl CancelToken {
     #[cfg(feature = "tls")]
     fn build_tls_config(&self) -> crate::transport::TlsConfig {
-        crate::transport::TlsConfig::new(self.ssl_mode, &self.host)
-            .accept_invalid_certs(self.accept_invalid_certs)
+        let mut tls_config = crate::transport::TlsConfig::new(self.ssl_mode, &self.host)
+            .accept_invalid_certs(self.accept_invalid_certs);
+        if let Some(ref ca) = self.ca_cert {
+            tls_config = tls_config.ca_cert(ca.clone());
+        }
+        if let Some(ref cert) = self.client_cert {
+            tls_config = tls_config.client_cert(cert.clone());
+        }
+        if let Some(ref key) = self.client_key {
+            tls_config = tls_config.client_key(key.clone());
+        }
+        if let Some(ref provider) = self.crypto_provider {
+            tls_config = tls_config.crypto_provider(Arc::clone(provider));
+        }
+        tls_config
     }
 
     /// Send a cancellation request to the server.
@@ -78,14 +135,6 @@ impl CancelToken {
     /// `CancelRequest` message, and closes the connection. The server
     /// will then attempt to cancel the running query on the original
     /// connection.
-    ///
-    /// Note that cancellation is not guaranteed — the server may not
-    /// be able to cancel the query if it's in a non-interruptible state.
-    /// The cancellation request itself is always acknowledged.
-    ///
-    /// # Errors
-    /// Returns an error if the TCP connection cannot be established or
-    /// the cancellation message cannot be sent.
     #[must_use = "cancel errors should be checked"]
     pub async fn cancel(&self) -> Result<()> {
         self.cancel_with_timeout(None).await
@@ -112,8 +161,8 @@ impl CancelToken {
         let raw_transport = build_cancel_transport(&config, timeout).await?;
 
         // Apply TLS if the server requires it.
-        // Cancellation connections must follow the same hostname-verification
-        // semantics as ordinary connections; do not silently widen trust here.
+        // Cancellation connections must follow the same CA/mTLS/hostname
+        // verification semantics as ordinary connections.
         #[cfg(feature = "tls")]
         let mut transport = if self.ssl_mode != SslMode::Disable {
             let tls_config = self.build_tls_config();
@@ -169,7 +218,7 @@ impl CancelToken {
 // Platform-specific transport construction for cancellation
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_os = "wasi")]
 async fn build_cancel_transport(
     config: &Config,
     timeout: Option<Duration>,
@@ -183,7 +232,7 @@ async fn build_cancel_transport(
     Ok(ClientTransport::Wasi(tcp))
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+#[cfg(all(not(target_os = "wasi"), feature = "tokio-transport"))]
 async fn build_cancel_transport(
     config: &Config,
     timeout: Option<Duration>,
@@ -198,7 +247,7 @@ async fn build_cancel_transport(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_os = "wasi"),
     not(feature = "tokio-transport"),
     feature = "test-native"
 ))]
@@ -216,7 +265,7 @@ async fn build_cancel_transport(
 }
 
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(target_os = "wasi"),
     not(feature = "tokio-transport"),
     not(feature = "test-native")
 ))]
@@ -245,6 +294,11 @@ mod tests {
             secret_key: 67890,
             ssl_mode: SslMode::Disable,
             accept_invalid_certs: false,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+            #[cfg(feature = "tls")]
+            crypto_provider: None,
         }
     }
 
@@ -260,12 +314,21 @@ mod tests {
     }
 
     #[test]
+    fn test_cancel_token_debug_redacts_secrets() {
+        let mut token = make_token();
+        token.client_key = Some(b"SECRET_CLIENT_KEY".to_vec());
+
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("67890"));
+        assert!(!debug.contains("SECRET_CLIENT_KEY"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn test_cancel_token_accessors() {
-        let token = CancelToken {
-            process_id: 42,
-            secret_key: 99,
-            ..make_token()
-        };
+        let mut token = make_token();
+        token.process_id = 42;
+        token.secret_key = 99;
 
         assert_eq!(token.process_id(), 42);
         assert_eq!(token.secret_key(), 99);
@@ -273,16 +336,26 @@ mod tests {
 
     #[cfg(feature = "tls")]
     #[test]
-    fn test_cancel_token_tls_config_preserves_hostname_verification() {
-        let token = CancelToken {
-            ssl_mode: SslMode::VerifyFull,
-            accept_invalid_certs: true,
-            ..make_token()
-        };
+    fn test_cancel_token_tls_config_preserves_ca_and_mtls() {
+        let mut token = make_token();
+        token.ssl_mode = SslMode::VerifyFull;
+        token.accept_invalid_certs = true;
+        token.ca_cert = Some(b"CA_PEM".to_vec());
+        token.client_cert = Some(b"CERT_PEM".to_vec());
+        token.client_key = Some(b"KEY_PEM".to_vec());
 
         let tls_config = token.build_tls_config();
         assert_eq!(tls_config.mode, SslMode::VerifyFull);
         assert_eq!(tls_config.server_name, "localhost");
         assert!(tls_config.accept_invalid_certs);
+        assert_eq!(tls_config.ca_cert.as_deref(), Some(b"CA_PEM".as_slice()));
+        assert_eq!(
+            tls_config.client_cert.as_deref(),
+            Some(b"CERT_PEM".as_slice())
+        );
+        assert_eq!(
+            tls_config.client_key.as_deref(),
+            Some(b"KEY_PEM".as_slice())
+        );
     }
 }

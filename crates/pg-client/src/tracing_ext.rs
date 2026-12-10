@@ -138,16 +138,10 @@ pub const TARGET_CANCEL: &str = "wasi_pg_client::cancel";
 // Sensitive data redaction helpers
 // ---------------------------------------------------------------------------
 
-/// Truncate a string to `max_len` characters, appending "..." if truncated.
+/// Truncate a string to `max_len` bytes (on a UTF-8 char boundary), appending "..." if truncated.
 ///
-/// Used for SQL text in DEBUG-level tracing to avoid flooding logs with
-/// huge queries. Full SQL can be logged at TRACE level.
-///
-/// # Examples
-/// ```ignore
-/// assert_eq!(truncate_str("hello world", 5), "hello...");
-/// assert_eq!(truncate_str("hi", 10), "hi");
-/// ```
+/// Used for SQL text in TRACE-level logging to avoid flooding logs with huge queries.
+#[allow(dead_code)]
 pub fn truncate_str(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
@@ -161,35 +155,102 @@ pub fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
-/// Redact a connection string (URI), replacing the password with "***".
-///
-/// # Examples
-/// ```ignore
-/// let input = "postgresql://user:secret@host:5432/db";
-/// let output = redact_connection_string(input);
-/// assert_eq!(output, "postgresql://user:***@host:5432/db");
-/// ```
+/// Redact passwords in a PostgreSQL connection string (URI or key-value format),
+/// replacing any password value with `"***"`.
 #[allow(dead_code)]
 pub fn redact_connection_string(s: &str) -> String {
-    // Simple heuristic: find the userinfo part (between :// and the last @
-    // before the first / after the authority). We need to find the @ that
-    // separates userinfo from host, not an @ inside the password.
-    // Strategy: find the last @ in the authority component.
     if let Some(start) = s.find("://") {
-        let after_scheme = &s[start + 3..];
-        // Find the last @ in the authority part (before the first / or end)
-        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let mut out = s.to_string();
+        let after_scheme_offset = start + 3;
+        let after_scheme = &s[after_scheme_offset..];
+        // Authority ends at the first '/', '?', or '#'
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
             let user_part = &authority[..at_pos];
             if let Some(colon_pos) = user_part.find(':') {
-                let before = &s[..start + 3 + colon_pos + 1];
-                let after = &s[start + 3 + at_pos..];
-                return format!("{}***{}", before, after);
+                let before = &s[..after_scheme_offset + colon_pos + 1];
+                let after = &s[after_scheme_offset + at_pos..];
+                out = format!("{before}***{after}");
             }
         }
+        // Also redact `password=...` in query string if present.
+        return redact_query_password(&out);
     }
-    s.to_string()
+
+    redact_kv_password(s)
+}
+
+#[allow(dead_code)]
+fn redact_query_password(uri: &str) -> String {
+    let Some(q_idx) = uri.find('?') else {
+        return uri.to_string();
+    };
+    let (prefix, rest) = uri.split_at(q_idx + 1);
+    let (query, frag) = match rest.find('#') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    let mut out = String::with_capacity(uri.len());
+    out.push_str(prefix);
+    for (i, pair) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        if let Some((k, _)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("password") {
+                out.push_str(k);
+                out.push_str("=***");
+                continue;
+            }
+        }
+        out.push_str(pair);
+    }
+    out.push_str(frag);
+    out
+}
+
+#[allow(dead_code)]
+fn redact_kv_password(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        // Copy whitespace verbatim.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let token_start = i;
+        let mut in_quote = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' {
+                in_quote = !in_quote;
+                i += 1;
+            } else if b.is_ascii_whitespace() && !in_quote {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let token = &s[token_start..i];
+        if let Some((k, _)) = token.split_once('=') {
+            if k.eq_ignore_ascii_case("password") {
+                out.push_str(k);
+                out.push_str("=***");
+                continue;
+            }
+        }
+        out.push_str(token);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +309,28 @@ mod tests {
         let input = "postgresql://user@host:5432/db";
         let output = redact_connection_string(input);
         assert_eq!(output, "postgresql://user@host:5432/db");
+    }
+
+    #[test]
+    fn test_redact_connection_string_at_in_query_no_slash() {
+        let input = "postgresql://host:5432?application_name=foo@bar&password=secret";
+        let output = redact_connection_string(input);
+        assert_eq!(
+            output,
+            "postgresql://host:5432?application_name=foo@bar&password=***"
+        );
+        assert!(!output.contains("secret"));
+    }
+
+    #[test]
+    fn test_redact_connection_string_key_value_password() {
+        let input = "host=localhost port=5432 user=pg password='my secret' sslmode=require";
+        let output = redact_connection_string(input);
+        assert_eq!(
+            output,
+            "host=localhost port=5432 user=pg password=*** sslmode=require"
+        );
+        assert!(!output.contains("my secret"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 use super::{AsyncTransport, TransportError};
@@ -18,21 +19,9 @@ pub struct NativeTcpTransport {
 impl NativeTcpTransport {
     /// Connect to a PostgreSQL server using a blocking TCP stream.
     pub fn connect(host: &str, port: u16) -> Result<Self, TransportError> {
-        let addr = format!("{}:{}", host, port);
         let stream =
-            std::net::TcpStream::connect(&addr).map_err(|e| TransportError::Io(e.to_string()))?;
-        stream
-            .set_nonblocking(false)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        // Disable Nagle's algorithm — the PostgreSQL wire protocol sends
-        // many small messages and expects them to be delivered promptly.
-        // Without TCP_NODELAY, the kernel may buffer small writes, causing
-        // protocol-level deadlocks (server waits for data, client waits
-        // for response).
-        stream
-            .set_nodelay(true)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        Ok(Self { stream })
+            std::net::TcpStream::connect((host, port)).map_err(TransportError::from_io_error)?;
+        Self::configure_stream(stream)
     }
 
     /// Connect with an optional timeout.
@@ -41,20 +30,60 @@ impl NativeTcpTransport {
         port: u16,
         timeout: Option<Duration>,
     ) -> Result<Self, TransportError> {
-        let addr = format!("{}:{}", host, port);
         let stream = match timeout {
             Some(dur) => {
-                let socket_addr = addr
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|e| TransportError::Io(e.to_string()))?;
-                std::net::TcpStream::connect_timeout(&socket_addr, dur)
+                let addrs: Vec<_> = (host, port)
+                    .to_socket_addrs()
+                    .map_err(|_| TransportError::DnsResolutionFailed {
+                        host: host.to_string(),
+                    })?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(TransportError::DnsResolutionFailed {
+                        host: host.to_string(),
+                    });
+                }
+                let mut last_err = None;
+                let mut connected = None;
+                for addr in addrs {
+                    match std::net::TcpStream::connect_timeout(&addr, dur) {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                match connected {
+                    Some(s) => s,
+                    None => {
+                        return Err(TransportError::from_io_error(last_err.unwrap_or_else(
+                            || {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotConnected,
+                                    "connect failed",
+                                )
+                            },
+                        )));
+                    }
+                }
             }
-            None => std::net::TcpStream::connect(&addr),
-        }
-        .map_err(|e| TransportError::Io(e.to_string()))?;
+            None => {
+                std::net::TcpStream::connect((host, port)).map_err(TransportError::from_io_error)?
+            }
+        };
+        Self::configure_stream(stream)
+    }
+
+    fn configure_stream(stream: std::net::TcpStream) -> Result<Self, TransportError> {
         stream
             .set_nonblocking(false)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+            .map_err(TransportError::from_io_error)?;
+        // Disable Nagle's algorithm — the PostgreSQL wire protocol sends
+        // many small messages and expects them to be delivered promptly.
+        stream
+            .set_nodelay(true)
+            .map_err(TransportError::from_io_error)?;
         Ok(Self { stream })
     }
 }
@@ -63,8 +92,7 @@ impl NativeTcpTransport {
 impl Drop for NativeTcpTransport {
     fn drop(&mut self) {
         // Best-effort: shut down the socket synchronously so the server
-        // receives a TCP FIN promptly. Without this, the OS may hold the
-        // connection in TIME_WAIT, causing accumulation in test suites.
+        // receives a TCP FIN promptly.
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -73,43 +101,38 @@ impl Drop for NativeTcpTransport {
 impl AsyncTransport for NativeTcpTransport {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
         use std::io::Read;
-        self.stream
-            .read(buf)
-            .map_err(|e| TransportError::Io(e.to_string()))
+        self.stream.read(buf).map_err(TransportError::from_io_error)
     }
 
     async fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
         use std::io::Write;
         self.stream
             .write(buf)
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
         use std::io::Write;
         self.stream
             .write_all(buf)
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
         use std::io::Read;
-        self.stream.read_exact(buf).map_err(|e| match e.kind() {
-            std::io::ErrorKind::UnexpectedEof => TransportError::UnexpectedEof,
-            _ => TransportError::Io(e.to_string()),
-        })
+        self.stream
+            .read_exact(buf)
+            .map_err(TransportError::from_io_error)
     }
 
     async fn flush(&mut self) -> Result<(), TransportError> {
         use std::io::Write;
-        self.stream
-            .flush()
-            .map_err(|e| TransportError::Io(e.to_string()))
+        self.stream.flush().map_err(TransportError::from_io_error)
     }
 
     async fn shutdown(&mut self) -> Result<(), TransportError> {
         self.stream
             .shutdown(std::net::Shutdown::Both)
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 }

@@ -17,12 +17,14 @@ pub async fn auth<T: AsyncTransport>(
 ) -> Result<(), AuthError> {
     let password = config.get_password().ok_or(AuthError::PasswordRequired)?;
     let hash = authentication::md5_hash(config.get_user().as_bytes(), password.as_bytes(), salt);
-    codec
+    let res = codec
         .send(
             transport,
             &FrontendMessage::PasswordMessage {
                 password: hash.into_bytes(),
             },
         )
-        .await
+        .await;
+    codec.clear_and_zeroize_write_buf();
+    res
 }

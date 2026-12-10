@@ -7,14 +7,14 @@ use crate::Transaction;
 
 /// A savepoint within an active transaction.
 ///
-/// Created via [`Transaction::savepoint`].  The savepoint acts as a
+/// Created via [`Transaction::savepoint`]. The savepoint acts as a
 /// sub-transaction: it can be released (committed) or rolled back independently
 /// of the outer transaction.
 ///
 /// # Drop behaviour
 ///
 /// If the savepoint is not explicitly released or rolled back before it goes
-/// out of scope, `Drop` cannot perform async I/O.  Users should always call
+/// out of scope, `Drop` cannot perform async I/O. Users should always call
 /// [`release`](Self::release) or [`rollback`](Self::rollback) explicitly.
 #[non_exhaustive]
 pub struct Savepoint<'t, 'c> {
@@ -30,17 +30,21 @@ impl<'t, 'c> Savepoint<'t, 'c> {
         let sql = format!("RELEASE SAVEPOINT {}", quote_identifier(&self.name));
         self.transaction.conn.execute(&sql).await?;
         self.released = true;
-        self.transaction.savepoint_depth -= 1;
+        self.transaction.savepoint_depth = self.transaction.savepoint_depth.saturating_sub(1);
         Ok(())
     }
 
-    /// Roll back to the savepoint.
+    /// Roll back to the savepoint and release it so its name is no longer
+    /// held on the server.
     #[must_use = "savepoint rollback errors should be checked"]
     pub async fn rollback(mut self) -> Result<()> {
-        let sql = format!("ROLLBACK TO SAVEPOINT {}", quote_identifier(&self.name));
-        self.transaction.conn.execute(&sql).await?;
+        let quoted = quote_identifier(&self.name);
+        let rollback_sql = format!("ROLLBACK TO SAVEPOINT {quoted}");
+        self.transaction.conn.execute(&rollback_sql).await?;
+        let release_sql = format!("RELEASE SAVEPOINT {quoted}");
+        self.transaction.conn.execute(&release_sql).await?;
         self.released = true;
-        self.transaction.savepoint_depth -= 1;
+        self.transaction.savepoint_depth = self.transaction.savepoint_depth.saturating_sub(1);
         Ok(())
     }
 
@@ -85,13 +89,9 @@ impl<'t, 'c> Savepoint<'t, 'c> {
 
 impl<'t, 'c> Drop for Savepoint<'t, 'c> {
     fn drop(&mut self) {
-        if self.released || std::thread::panicking() {
+        if self.released {
             return;
         }
-        // Drop cannot be async.  We cannot send a ROLLBACK TO SAVEPOINT here.
-        // Users must call .release().await or .rollback().await explicitly.
-        // Best-effort: the outer Transaction::drop will eventually close the
-        // connection if the transaction is left in a bad state.
-        self.transaction.savepoint_depth -= 1;
+        self.transaction.savepoint_depth = self.transaction.savepoint_depth.saturating_sub(1);
     }
 }

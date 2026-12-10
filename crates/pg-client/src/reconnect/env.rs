@@ -13,6 +13,9 @@ use std::time::Duration;
 use crate::config::ConfigError;
 use crate::reconnect::config::{ReconnectConfig, StaleConfig};
 
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Apply reconnection-related environment variables to the config.
 ///
 /// This is called during `Config::from_env()`.
@@ -63,14 +66,6 @@ pub fn apply_reconnect_env(
 }
 
 /// Parse reconnection-related parameters from a connection string.
-///
-/// Supported parameters:
-///
-/// - `reconnect` — "true" / "false"
-/// - `reconnect_max_attempts` — integer
-/// - `reconnect_initial_delay_ms` — integer (milliseconds)
-/// - `reconnect_max_delay_ms` — integer (milliseconds)
-/// - `stale_threshold_secs` — integer (seconds)
 pub fn parse_reconnect_params(
     reconnect: &mut ReconnectConfig,
     stale: &mut StaleConfig,
@@ -212,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_apply_reconnect_env() {
-        // Set env vars
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("PGRECONNECT", "true");
         std::env::set_var("PGRECONNECT_ATTEMPTS", "7");
         std::env::set_var("PGRECONNECT_DELAY_MS", "500");
@@ -221,38 +216,39 @@ mod tests {
 
         let mut reconnect = ReconnectConfig::default();
         let mut stale = StaleConfig::default();
-        apply_reconnect_env(&mut reconnect, &mut stale).unwrap();
+        let res = apply_reconnect_env(&mut reconnect, &mut stale);
 
-        assert!(reconnect.enabled);
-        assert_eq!(reconnect.max_attempts, 7);
-        assert_eq!(reconnect.initial_delay, Duration::from_millis(500));
-        assert_eq!(reconnect.max_delay, Duration::from_secs(20));
-        assert_eq!(stale.stale_threshold, Duration::from_secs(120));
-
-        // Clean up
         std::env::remove_var("PGRECONNECT");
         std::env::remove_var("PGRECONNECT_ATTEMPTS");
         std::env::remove_var("PGRECONNECT_DELAY_MS");
         std::env::remove_var("PGRECONNECT_MAX_DELAY_MS");
         std::env::remove_var("PGSTALE_THRESHOLD_SECS");
+
+        res.unwrap();
+        assert!(reconnect.enabled);
+        assert_eq!(reconnect.max_attempts, 7);
+        assert_eq!(reconnect.initial_delay, Duration::from_millis(500));
+        assert_eq!(reconnect.max_delay, Duration::from_secs(20));
+        assert_eq!(stale.stale_threshold, Duration::from_secs(120));
     }
 
     #[test]
     fn test_apply_reconnect_env_invalid_values_rejected() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("PGRECONNECT_ATTEMPTS", "not_a_number");
         std::env::set_var("PGRECONNECT_DELAY_MS", "also_not_a_number");
 
         let mut reconnect = ReconnectConfig::default();
         let mut stale = StaleConfig::default();
-        let err = apply_reconnect_env(&mut reconnect, &mut stale).unwrap_err();
+        let res = apply_reconnect_env(&mut reconnect, &mut stale);
 
+        std::env::remove_var("PGRECONNECT_ATTEMPTS");
+        std::env::remove_var("PGRECONNECT_DELAY_MS");
+
+        let err = res.unwrap_err();
         assert!(matches!(err, ConfigError::InvalidValue(_)));
         assert!(err
             .to_string()
             .contains("PGRECONNECT_ATTEMPTS: expected integer"));
-
-        // Clean up
-        std::env::remove_var("PGRECONNECT_ATTEMPTS");
-        std::env::remove_var("PGRECONNECT_DELAY_MS");
     }
 }

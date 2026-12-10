@@ -7,23 +7,21 @@
 //! # Example
 //! ```ignore
 //! let results = conn.pipeline()
-//!     .query("SELECT $1", &[&1i32])
-//!     .query("SELECT $1", &[&2i32])
+//!     .query("SELECT $1", &[&1i32])?
+//!     .query("SELECT $1", &[&2i32])?
 //!     .finish()
 //!     .await?;
 //! ```
 
 use std::sync::Arc;
 
-use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
-
 use crate::connection::{Connection, ConnectionState};
 use crate::error::{PgError, PgServerError, Result};
+use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 use crate::query::params::encode_params_text;
+use crate::query::read_row_description;
 use crate::query::result::{CommandTag, QueryResult};
 use crate::query::row::{FieldDescription, Row};
-use crate::query::{read_data_row, read_row_description};
-use crate::transport::AsyncTransport;
 
 // ---------------------------------------------------------------------------
 // Pipeline types
@@ -101,82 +99,74 @@ impl<'a> Pipeline<'a> {
     ///
     /// Operations are sent as a single pipeline:
     /// ```text
-    /// Parse | Bind | Execute | ... | Parse | Bind | Execute | Sync
+    /// Parse | Bind | Describe | Execute | ... | Parse | Bind | Describe | Execute | Sync
     /// ```
     #[must_use = "pipeline errors should be checked"]
     pub async fn finish(self) -> Result<Vec<PipelineResult>> {
         let conn = self.conn;
+        if self.ops.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        conn.ensure_ready().await?;
         conn.transition(ConnectionState::ActiveExtendedQuery)?;
 
+        // Record op kinds before consuming self.ops by value (avoiding cloning sql & params).
+        let op_is_query: Vec<bool> = self
+            .ops
+            .iter()
+            .map(|op| matches!(op, PipelineOp::Query { .. }))
+            .collect();
+
         // Send all operations as a batch
-        for op in &self.ops {
-            match op {
+        for op in self.ops {
+            let (sql, params) = match op {
                 PipelineOp::Query { sql, params } | PipelineOp::Execute { sql, params } => {
-                    conn.codec
-                        .encode_and_write(
-                            &mut conn.transport,
-                            &FrontendMessage::Parse {
-                                name: String::new(),
-                                sql: sql.clone(),
-                                param_types: vec![],
-                            },
-                        )
-                        .await?;
-
-                    conn.codec
-                        .encode_and_write(
-                            &mut conn.transport,
-                            &FrontendMessage::Bind {
-                                portal: String::new(),
-                                statement: String::new(),
-                                param_formats: vec![crate::protocol::FormatCode::Text],
-                                params: params.clone(),
-                                result_formats: vec![crate::protocol::FormatCode::Binary],
-                            },
-                        )
-                        .await?;
-
-                    // Describe the unnamed portal so the server sends
-                    // RowDescription before any DataRow.
-                    conn.codec
-                        .encode_and_write(
-                            &mut conn.transport,
-                            &FrontendMessage::Describe {
-                                variant: b'P',
-                                name: String::new(),
-                            },
-                        )
-                        .await?;
-
-                    conn.codec
-                        .encode_and_write(
-                            &mut conn.transport,
-                            &FrontendMessage::Execute {
-                                portal: String::new(),
-                                max_rows: 0,
-                            },
-                        )
-                        .await?;
+                    (sql, params)
                 }
-            }
+            };
+
+            conn.write_msg(&FrontendMessage::Parse {
+                name: String::new(),
+                sql,
+                param_types: vec![],
+            })
+            .await?;
+
+            conn.write_msg(&FrontendMessage::Bind {
+                portal: String::new(),
+                statement: String::new(),
+                param_formats: vec![crate::protocol::FormatCode::Text],
+                params,
+                result_formats: vec![crate::protocol::FormatCode::Binary],
+            })
+            .await?;
+
+            conn.write_msg(&FrontendMessage::Describe {
+                variant: b'P',
+                name: String::new(),
+            })
+            .await?;
+
+            conn.write_msg(&FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            })
+            .await?;
         }
 
         // Single Sync at the end
-        conn.codec
-            .encode_and_write(&mut conn.transport, &FrontendMessage::Sync)
-            .await?;
-
-        // Flush the entire batch
-        conn.transport.flush().await.map_err(PgError::Transport)?;
+        conn.write_msg(&FrontendMessage::Sync).await?;
+        conn.flush_transport().await?;
 
         // Read results
-        let mut results = Vec::with_capacity(self.ops.len());
-        let mut current_op = 0;
+        let mut results = Vec::with_capacity(op_is_query.len());
+        let mut current_op = 0usize;
         let mut current_columns: Option<Arc<Vec<FieldDescription>>> = None;
         let mut current_rows: Vec<Row> = Vec::new();
 
         loop {
-            let msg = conn.codec.read_message(&mut conn.transport).await?;
+            let msg = conn.read_msg().await?;
             if conn.handle_async_message(&msg) {
                 continue;
             }
@@ -184,47 +174,55 @@ impl<'a> Pipeline<'a> {
                 BackendMessage::ParseComplete => {}
                 BackendMessage::BindComplete => {}
                 BackendMessage::NoData => {
-                    // Statement doesn't return rows (INSERT, UPDATE, etc.)
+                    current_columns = None;
+                    current_rows.clear();
                 }
                 BackendMessage::RowDescription(body) => {
                     current_columns = Some(Arc::new(read_row_description(body)?));
+                    current_rows.clear();
                 }
                 BackendMessage::DataRow(body) => {
-                    let values = read_data_row(body)?;
-                    current_rows.push(Row::new(
-                        current_columns.clone().unwrap_or_default(),
-                        values,
-                    ));
+                    if op_is_query.get(current_op).copied().unwrap_or(false) {
+                        current_rows.push(Row::from_data_row(
+                            current_columns.clone().unwrap_or_default(),
+                            body,
+                        )?);
+                    }
                 }
                 BackendMessage::CommandComplete(body) => {
                     let tag = CommandTag::new(body.tag().unwrap_or("").into());
-
-                    // Determine if this was a Query or Execute op
-                    match self.ops.get(current_op) {
-                        Some(PipelineOp::Query { .. }) => {
+                    match op_is_query.get(current_op) {
+                        Some(true) => {
                             results.push(PipelineResult::Query(QueryResult::new(
                                 std::mem::take(&mut current_rows),
                                 tag,
                                 current_columns.take().unwrap_or_default(),
                             )));
                         }
-                        Some(PipelineOp::Execute { .. }) => {
+                        Some(false) => {
+                            current_rows.clear();
+                            current_columns = None;
                             results.push(PipelineResult::Execute(tag));
                         }
-                        None => {}
+                        None => {
+                            current_rows.clear();
+                            current_columns = None;
+                        }
                     }
                     current_op += 1;
                 }
                 BackendMessage::EmptyQueryResponse => {
-                    match self.ops.get(current_op) {
-                        Some(PipelineOp::Query { .. }) => {
+                    current_rows.clear();
+                    current_columns = None;
+                    match op_is_query.get(current_op) {
+                        Some(true) => {
                             results.push(PipelineResult::Query(QueryResult::new(
                                 Vec::new(),
                                 CommandTag::new("".into()),
                                 Arc::new(Vec::new()),
                             )));
                         }
-                        Some(PipelineOp::Execute { .. }) => {
+                        Some(false) => {
                             results.push(PipelineResult::Execute(CommandTag::new("".into())));
                         }
                         None => {}
@@ -234,13 +232,23 @@ impl<'a> Pipeline<'a> {
                 BackendMessage::ErrorResponse(body) => {
                     let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                     conn.read_until_ready().await?;
-                    conn.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
+                    let err = PgError::Server(Box::new(server_err));
+                    conn.mark_broken_if_needed(&err);
+                    return Err(err);
+                }
+                BackendMessage::CopyInResponse(_) => {
+                    conn.health.mark_broken();
+                    conn.state = ConnectionState::Closed;
+                    return Err(PgError::Protocol(
+                        crate::protocol::ProtocolError::ProtocolViolation(
+                            "unexpected CopyInResponse during pipeline execution".into(),
+                        ),
+                    ));
                 }
                 BackendMessage::ReadyForQuery(body) => {
-                    conn.transaction_status = TransactionStatus::from_u8(body.status())
+                    let status = TransactionStatus::from_u8(body.status())
                         .unwrap_or(TransactionStatus::Idle);
-                    conn.state = ConnectionState::Idle;
+                    conn.on_ready_for_query(status);
                     break;
                 }
                 _ => {}

@@ -1,15 +1,18 @@
 //! PostgreSQL authentication (async).
 //!
 //! This module implements the client side of PostgreSQL authentication:
-//! Trust, Cleartext Password, MD5, and SCRAM-SHA-256.
+//! Trust, Cleartext Password, MD5 (behind `md5-auth`), and SCRAM-SHA-256 (behind `scram`).
 //!
 //! All network I/O is async; all cryptography is sync pure-Rust.
 
 mod cleartext;
+#[cfg(feature = "md5-auth")]
 mod md5;
+#[cfg(feature = "scram")]
 mod scram;
 
 use std::collections::HashMap;
+use std::fmt;
 
 use crate::protocol::{
     BackendMessage, FrontendMessage, MessageBuffer, MessageEncoder, ProtocolError,
@@ -17,11 +20,21 @@ use crate::protocol::{
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 
-use crate::config::Config;
+use crate::config::{zeroize_bytes, Config};
+use crate::error::PgServerError;
 use crate::transport::{AsyncTransport, TransportError};
 
 #[cfg(feature = "tracing")]
 use crate::tracing_ext::TARGET_AUTH;
+
+/// Maximum retained capacity of `Codec::write_buf` after sending a large message.
+const MAX_IDLE_WRITE_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Maximum number of `ParameterStatus` entries stored during startup.
+const MAX_STARTUP_PARAMS: usize = 1024;
+
+/// Maximum total backend messages accepted between `AuthenticationOk` and `ReadyForQuery`.
+const MAX_STARTUP_MESSAGES: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // AuthError
@@ -47,9 +60,29 @@ pub enum AuthError {
     #[error("refusing {method} authentication over an unencrypted transport; enable TLS or explicitly opt in to insecure auth")]
     InsecureAuthentication { method: &'static str },
 
-    /// The server returned an error response during authentication.
+    /// The server requested an authentication method disallowed by `require_auth`.
+    #[error(
+        "server requested {method} authentication, which is rejected by require_auth={required}"
+    )]
+    AuthMethodRejected {
+        method: &'static str,
+        required: String,
+    },
+
+    /// `channel_binding=require` could not be satisfied.
+    #[error("channel_binding=require could not be satisfied")]
+    ChannelBindingRequired,
+
+    /// The requested authentication method was disabled at compile time.
+    #[error("{method} authentication is disabled; enable the '{feature}' feature")]
+    AuthMethodDisabled {
+        method: &'static str,
+        feature: &'static str,
+    },
+
+    /// The server returned a structured error response during authentication.
     #[error("server error: {0}")]
-    ServerError(String),
+    ServerError(Box<PgServerError>),
 
     /// An unexpected message was received during authentication.
     #[error("unexpected message during authentication")]
@@ -77,7 +110,7 @@ pub enum AuthError {
 // ---------------------------------------------------------------------------
 
 /// Parameters sent by the server after a successful authentication.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServerParams {
     /// Backend process ID (from `BackendKeyData`).
     pub process_id: i32,
@@ -93,9 +126,53 @@ pub struct ServerParams {
     pub params: HashMap<String, String>,
 }
 
+impl fmt::Debug for ServerParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerParams")
+            .field("process_id", &self.process_id)
+            .field("secret_key", &"[REDACTED]")
+            .field("server_version", &self.server_version)
+            .field("server_encoding", &self.server_encoding)
+            .field("client_encoding", &self.client_encoding)
+            .field("params", &self.params)
+            .finish()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Codec — thin wrapper that bridges AsyncTransport ↔ pg-protocol
 // ---------------------------------------------------------------------------
+
+/// Drop guard that truncates `BytesMut` back to `prev_len` if an async read is
+/// cancelled or errors before updating the length.
+struct TruncateOnDrop<'a> {
+    buf: &'a mut BytesMut,
+    prev_len: usize,
+    armed: bool,
+}
+
+impl<'a> TruncateOnDrop<'a> {
+    fn new(buf: &'a mut BytesMut, prev_len: usize) -> Self {
+        Self {
+            buf,
+            prev_len,
+            armed: true,
+        }
+    }
+
+    fn commit(mut self, final_len: usize) {
+        self.buf.truncate(final_len);
+        self.armed = false;
+    }
+}
+
+impl Drop for TruncateOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.buf.truncate(self.prev_len);
+        }
+    }
+}
 
 /// A small helper that reads raw bytes from an [`AsyncTransport`], parses
 /// backend messages, and encodes / writes frontend messages.
@@ -113,9 +190,28 @@ impl Codec {
         }
     }
 
+    /// Create a new codec with a custom maximum buffered message size.
+    pub fn with_max_buffered_bytes(max_buffered_bytes: usize) -> Self {
+        Self {
+            read_buf: MessageBuffer::with_max_buffered_bytes(max_buffered_bytes),
+            write_buf: BytesMut::with_capacity(4096),
+        }
+    }
+
+    /// Configure the maximum buffered message size in bytes.
+    pub fn set_max_buffered_bytes(&mut self, max_buffered_bytes: usize) {
+        self.read_buf.set_max_buffered_bytes(max_buffered_bytes);
+    }
+
+    /// Returns the maximum buffered message size in bytes.
+    pub fn max_buffered_bytes(&self) -> usize {
+        self.read_buf.max_buffered_bytes()
+    }
+
     /// Read the next complete backend message from `transport`.
     ///
-    /// This method blocks (async) until a full message has been received.
+    /// Reads directly into the internal `BytesMut` buffer without an intermediate
+    /// stack array, avoiding extra copies and shrinking async future size.
     pub async fn read_message<T: AsyncTransport>(
         &mut self,
         transport: &mut T,
@@ -131,12 +227,19 @@ impl Codec {
                 );
                 return Ok(msg);
             }
-            let mut tmp = [0u8; 4096];
-            let n = transport.read(&mut tmp).await?;
+
+            let chunk = self.read_buf.next_read_chunk_size()?;
+            let buf = self.read_buf.bytes_mut();
+            let prev_len = buf.len();
+            buf.resize(prev_len + chunk, 0);
+            let guard = TruncateOnDrop::new(buf, prev_len);
+
+            let n = transport.read(&mut guard.buf[prev_len..]).await?;
+            guard.commit(prev_len + n);
+
             if n == 0 {
                 return Err(AuthError::Transport(TransportError::UnexpectedEof));
             }
-            self.read_buf.try_extend(&tmp[..n])?;
         }
     }
 
@@ -158,7 +261,9 @@ impl Codec {
         );
         self.write_buf.clear();
         MessageEncoder::encode(msg, &mut self.write_buf)?;
-        transport.write_all(&self.write_buf).await?;
+        let res = transport.write_all(&self.write_buf).await;
+        self.maybe_shrink_write_buf();
+        res?;
         transport.flush().await?;
         Ok(())
     }
@@ -166,7 +271,7 @@ impl Codec {
     /// Encode `msg` and write it to `transport` **without flushing**.
     ///
     /// This is used for the extended query protocol where Parse, Bind,
-    /// Execute, and Sync must be sent as a single batch.  Call
+    /// Execute, and Sync must be sent as a single batch. Call
     /// `transport.flush()` once after all messages have been written.
     pub async fn encode_and_write<T: AsyncTransport>(
         &mut self,
@@ -175,16 +280,32 @@ impl Codec {
     ) -> Result<(), AuthError> {
         self.write_buf.clear();
         MessageEncoder::encode(msg, &mut self.write_buf)?;
-        transport.write_all(&self.write_buf).await?;
+        let res = transport.write_all(&self.write_buf).await;
+        self.maybe_shrink_write_buf();
+        res?;
+        Ok(())
+    }
+
+    /// Write a `CopyData` message directly from a borrowed slice without allocating
+    /// a `Vec<u8>` copy of the payload. Does not flush `transport`.
+    pub async fn write_copy_data<T: AsyncTransport>(
+        &mut self,
+        transport: &mut T,
+        data: &[u8],
+    ) -> Result<(), AuthError> {
+        let payload_len = i32::try_from(data.len().saturating_add(4))
+            .map_err(|_| AuthError::Protocol(ProtocolError::InvalidLength))?;
+        let mut header = [0u8; 5];
+        header[0] = b'd';
+        header[1..5].copy_from_slice(&payload_len.to_be_bytes());
+        transport.write_all(&header).await?;
+        if !data.is_empty() {
+            transport.write_all(data).await?;
+        }
         Ok(())
     }
 
     /// Encode `msg` into the internal write buffer without writing to transport.
-    ///
-    /// This is used by the COPY protocol recovery code in `Drop` implementations
-    /// where async I/O is not available. The encoded message sits in the buffer
-    /// until the next `send()`, `encode_and_write()`, or until the transport
-    /// is flushed.
     pub fn encode_to_buffer(&mut self, msg: &FrontendMessage) -> Result<(), AuthError> {
         self.write_buf.clear();
         MessageEncoder::encode(msg, &mut self.write_buf)?;
@@ -192,10 +313,21 @@ impl Codec {
     }
 
     /// Returns a reference to the internal write buffer.
-    ///
-    /// Used by sync COPY recovery to access the encoded message bytes.
     pub fn write_buffer(&self) -> &[u8] {
         &self.write_buf
+    }
+
+    /// Zeroize and clear the internal write buffer (used after sending passwords).
+    pub(crate) fn clear_and_zeroize_write_buf(&mut self) {
+        zeroize_bytes(self.write_buf.as_mut());
+        self.write_buf.clear();
+        self.maybe_shrink_write_buf();
+    }
+
+    fn maybe_shrink_write_buf(&mut self) {
+        if self.write_buf.capacity() > MAX_IDLE_WRITE_BUF_CAPACITY {
+            self.write_buf = BytesMut::with_capacity(4096);
+        }
     }
 }
 
@@ -213,22 +345,50 @@ impl Default for Codec {
 ///
 /// After the startup message has been sent, call this function. It will
 /// handle all authentication methods (Trust, Cleartext, MD5, SCRAM-SHA-256)
-/// and then read the post-auth startup parameters (`BackendKeyData`,
+/// while enforcing `require_auth`, `channel_binding`, and transport security
+/// policies, and then read the post-auth startup parameters (`BackendKeyData`,
 /// `ParameterStatus`, …) until `ReadyForQuery`.
 pub async fn authenticate<T: AsyncTransport>(
     transport: &mut T,
     codec: &mut Codec,
     config: &Config,
 ) -> Result<ServerParams, AuthError> {
+    let require_auth = config.get_require_auth();
+    let mut auth_exchange_completed = false;
+
     loop {
         let msg = codec.read_message(transport).await?;
         match msg {
             BackendMessage::AuthenticationOk => {
+                if !auth_exchange_completed {
+                    // Server granted trust/no-auth access without any challenge.
+                    if !require_auth.allows_trust() {
+                        return Err(AuthError::AuthMethodRejected {
+                            method: "trust (no authentication)",
+                            required: require_auth.to_string(),
+                        });
+                    }
+                    if config.get_channel_binding() == crate::config::ChannelBinding::Require {
+                        return Err(AuthError::ChannelBindingRequired);
+                    }
+                }
                 #[cfg(feature = "tracing")]
                 tracing::info!(target: TARGET_AUTH, "Authentication successful");
                 break;
             }
             BackendMessage::AuthenticationCleartextPassword => {
+                if auth_exchange_completed {
+                    return Err(AuthError::UnexpectedMessage);
+                }
+                if !require_auth.allows_cleartext() {
+                    return Err(AuthError::AuthMethodRejected {
+                        method: "cleartext password",
+                        required: require_auth.to_string(),
+                    });
+                }
+                if config.get_channel_binding() == crate::config::ChannelBinding::Require {
+                    return Err(AuthError::ChannelBindingRequired);
+                }
                 #[cfg(feature = "tracing")]
                 tracing::debug!(target: TARGET_AUTH, method = "cleartext", "Server requested cleartext password authentication");
                 if !transport.is_secure() && !config.get_allow_insecure_auth() {
@@ -237,27 +397,71 @@ pub async fn authenticate<T: AsyncTransport>(
                     });
                 }
                 cleartext::auth(transport, codec, config).await?;
+                auth_exchange_completed = true;
             }
-            BackendMessage::AuthenticationMd5Password(body) => {
-                #[cfg(feature = "tracing")]
-                tracing::debug!(target: TARGET_AUTH, method = "md5", "Server requested MD5 password authentication");
-                if !transport.is_secure() && !config.get_allow_insecure_auth() {
-                    return Err(AuthError::InsecureAuthentication { method: "MD5" });
+            BackendMessage::AuthenticationMd5Password(_body) => {
+                if auth_exchange_completed {
+                    return Err(AuthError::UnexpectedMessage);
                 }
-                md5::auth(transport, codec, config, body.salt()).await?;
+                if !require_auth.allows_md5() {
+                    return Err(AuthError::AuthMethodRejected {
+                        method: "MD5",
+                        required: require_auth.to_string(),
+                    });
+                }
+                if config.get_channel_binding() == crate::config::ChannelBinding::Require {
+                    return Err(AuthError::ChannelBindingRequired);
+                }
+                #[cfg(not(feature = "md5-auth"))]
+                {
+                    return Err(AuthError::AuthMethodDisabled {
+                        method: "MD5",
+                        feature: "md5-auth",
+                    });
+                }
+                #[cfg(feature = "md5-auth")]
+                {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(target: TARGET_AUTH, method = "md5", "Server requested MD5 password authentication");
+                    if !transport.is_secure() && !config.get_allow_insecure_auth() {
+                        return Err(AuthError::InsecureAuthentication { method: "MD5" });
+                    }
+                    md5::auth(transport, codec, config, _body.salt()).await?;
+                    auth_exchange_completed = true;
+                }
             }
-            BackendMessage::AuthenticationSasl(body) => {
-                let mechanisms: Vec<String> =
-                    body.mechanisms().map(|m| Ok(m.to_string())).collect()?;
-                #[cfg(feature = "tracing")]
-                tracing::debug!(target: TARGET_AUTH, method = "scram-sha-256", "Server requested SASL authentication");
-                scram::auth(transport, codec, config, &mechanisms).await?;
+            BackendMessage::AuthenticationSasl(_body) => {
+                if auth_exchange_completed {
+                    return Err(AuthError::UnexpectedMessage);
+                }
+                if !require_auth.allows_scram() {
+                    return Err(AuthError::AuthMethodRejected {
+                        method: "SASL/SCRAM-SHA-256",
+                        required: require_auth.to_string(),
+                    });
+                }
+                #[cfg(not(feature = "scram"))]
+                {
+                    return Err(AuthError::AuthMethodDisabled {
+                        method: "SCRAM-SHA-256",
+                        feature: "scram",
+                    });
+                }
+                #[cfg(feature = "scram")]
+                {
+                    let mechanisms: Vec<String> =
+                        _body.mechanisms().map(|m| Ok(m.to_string())).collect()?;
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(target: TARGET_AUTH, method = "scram-sha-256", "Server requested SASL authentication");
+                    scram::auth(transport, codec, config, &mechanisms).await?;
+                    auth_exchange_completed = true;
+                }
             }
             BackendMessage::ErrorResponse(body) => {
                 #[cfg(feature = "tracing")]
                 tracing::error!(target: TARGET_AUTH, "Authentication failed: server returned error");
-                let msg = format_error_fields(&body)?;
-                return Err(AuthError::ServerError(msg));
+                let err = parse_server_error(&body)?;
+                return Err(AuthError::ServerError(Box::new(err)));
             }
             _ => {
                 #[cfg(feature = "tracing")]
@@ -279,8 +483,16 @@ async fn read_startup_params<T: AsyncTransport>(
     codec: &mut Codec,
 ) -> Result<ServerParams, AuthError> {
     let mut params = ServerParams::default();
+    let mut message_count = 0usize;
 
     loop {
+        message_count += 1;
+        if message_count > MAX_STARTUP_MESSAGES {
+            return Err(AuthError::Protocol(ProtocolError::ProtocolViolation(
+                "too many messages received during connection startup".into(),
+            )));
+        }
+
         let msg = codec.read_message(transport).await?;
         match msg {
             BackendMessage::BackendKeyData(body) => {
@@ -296,14 +508,21 @@ async fn read_startup_params<T: AsyncTransport>(
                     "client_encoding" => params.client_encoding = value.to_string(),
                     _ => {}
                 }
-                params.params.insert(name.to_string(), value.to_string());
+                if params.params.len() < MAX_STARTUP_PARAMS || params.params.contains_key(name) {
+                    params.params.insert(name.to_string(), value.to_string());
+                }
             }
             BackendMessage::ReadyForQuery(_) => break,
             BackendMessage::ErrorResponse(body) => {
-                let msg = format_error_fields(&body)?;
-                return Err(AuthError::ServerError(msg));
+                let err = parse_server_error(&body)?;
+                return Err(AuthError::ServerError(Box::new(err)));
             }
-            _ => {}
+            BackendMessage::NoticeResponse(_) | BackendMessage::NotificationResponse(_) => {
+                // Asynchronous messages may legally arrive during startup.
+            }
+            _ => {
+                return Err(AuthError::UnexpectedMessage);
+            }
         }
     }
 
@@ -314,29 +533,24 @@ async fn read_startup_params<T: AsyncTransport>(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the primary human-readable message from an `ErrorResponse` body.
-fn format_error_fields(
+/// Parse a full structured [`PgServerError`] (preserving SQLSTATE, severity,
+/// detail, hint, etc.) from an `ErrorResponse` body.
+pub(crate) fn parse_server_error(
     body: &crate::protocol::backend::ErrorResponseBody,
-) -> Result<String, AuthError> {
-    let mut msg = String::new();
+) -> Result<PgServerError, AuthError> {
+    let mut parsed_fields = Vec::new();
     let mut fields = body.fields();
     loop {
         match fields.next() {
             Ok(Some(field)) => {
-                if field.type_() == b'M' {
-                    if let Ok(v) = std::str::from_utf8(field.value_bytes()) {
-                        if !msg.is_empty() {
-                            msg.push_str("; ");
-                        }
-                        msg.push_str(v);
-                    }
-                }
+                let value = String::from_utf8_lossy(field.value_bytes()).into_owned();
+                parsed_fields.push((field.type_(), value));
             }
             Ok(None) => break,
             Err(e) => return Err(AuthError::Io(e)),
         }
     }
-    Ok(msg)
+    Ok(PgServerError::from_fields(parsed_fields))
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +625,7 @@ fn backend_message_type_name(msg: &BackendMessage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ChannelBinding, RequireAuth};
     use crate::transport::MockTransport;
 
     #[tokio::test]
@@ -433,6 +648,42 @@ mod tests {
 
         let params = authenticate(&mut mock, &mut codec, &config).await.unwrap();
         assert_eq!(params.server_version, "16.0");
+    }
+
+    #[tokio::test]
+    async fn test_authenticate_trust_rejected_by_require_auth() {
+        let mut response = Vec::new();
+        response.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+        response.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+
+        let mut mock = MockTransport::new(response);
+        let mut codec = Codec::new();
+        let config = Config::new()
+            .user("postgres")
+            .require_auth(RequireAuth::ScramSha256);
+
+        let err = authenticate(&mut mock, &mut codec, &config)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::AuthMethodRejected { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_authenticate_trust_rejected_by_channel_binding_require() {
+        let mut response = Vec::new();
+        response.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+        response.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+
+        let mut mock = MockTransport::new(response);
+        let mut codec = Codec::new();
+        let config = Config::new()
+            .user("postgres")
+            .channel_binding(ChannelBinding::Require);
+
+        let err = authenticate(&mut mock, &mut codec, &config)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::ChannelBindingRequired));
     }
 
     #[tokio::test]
@@ -459,6 +710,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_authenticate_rejects_second_challenge_downgrade() {
+        let mut response = Vec::new();
+        // Two cleartext challenges in a row (downgrade / replay loop)
+        response.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+        response.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+
+        let mut mock = MockTransport::new(response).with_secure(true);
+        let mut codec = Codec::new();
+        let config = Config::new().user("postgres").password("secret");
+
+        let err = authenticate(&mut mock, &mut codec, &config)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::UnexpectedMessage));
+    }
+
+    #[cfg(feature = "md5-auth")]
+    #[tokio::test]
     async fn test_authenticate_md5() {
         let mut response = Vec::new();
         // AuthenticationMD5Password with salt [1,2,3,4]
@@ -483,6 +752,26 @@ mod tests {
         assert!(password_msg.starts_with(b"md5"));
     }
 
+    #[cfg(not(feature = "md5-auth"))]
+    #[tokio::test]
+    async fn test_authenticate_md5_disabled_without_feature() {
+        let mut response = Vec::new();
+        response.extend_from_slice(&[b'R', 0, 0, 0, 12, 0, 0, 0, 5, 1, 2, 3, 4]);
+
+        let mut mock = MockTransport::new(response).with_secure(true);
+        let mut codec = Codec::new();
+        let config = Config::new().user("postgres").password("secret");
+
+        let result = authenticate(&mut mock, &mut codec, &config).await;
+        assert!(matches!(
+            result,
+            Err(AuthError::AuthMethodDisabled {
+                method: "MD5",
+                feature: "md5-auth"
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn test_authenticate_cleartext_rejected_without_tls() {
         let mut response = Vec::new();
@@ -501,6 +790,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "md5-auth")]
     #[tokio::test]
     async fn test_authenticate_md5_rejected_without_tls() {
         let mut response = Vec::new();
@@ -518,15 +808,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_authenticate_server_error() {
+    async fn test_authenticate_server_error_preserves_sqlstate() {
         let mut response = Vec::new();
-        // ErrorResponse
-        let mut err = vec![b'E', 0, 0, 0, 22];
-        err.extend_from_slice(b"S");
-        err.extend_from_slice(b"FATAL\0");
-        err.extend_from_slice(b"M");
-        err.extend_from_slice(b"bad auth\0");
-        err.push(0);
+        // ErrorResponse with SQLSTATE 57P03 (cannot_connect_now)
+        let mut body = Vec::new();
+        body.push(b'S');
+        body.extend_from_slice(b"FATAL\0");
+        body.push(b'V');
+        body.extend_from_slice(b"FATAL\0");
+        body.push(b'C');
+        body.extend_from_slice(b"57P03\0");
+        body.push(b'M');
+        body.extend_from_slice(b"the database system is starting up\0");
+        body.push(0);
+        let mut err = vec![b'E'];
+        err.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        err.extend_from_slice(&body);
         response.extend_from_slice(&err);
 
         let mut mock = MockTransport::new(response);
@@ -534,6 +831,26 @@ mod tests {
         let config = Config::new().user("postgres");
 
         let result = authenticate(&mut mock, &mut codec, &config).await;
-        assert!(matches!(result, Err(AuthError::ServerError(_))));
+        match result {
+            Err(AuthError::ServerError(server_err)) => {
+                assert_eq!(server_err.code, "57P03");
+                assert!(server_err.is_cannot_connect_now());
+                let pg_err: crate::error::PgError = AuthError::ServerError(server_err).into();
+                assert!(pg_err.is_connect_retryable());
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_server_params_debug_redacts_secret_key() {
+        let params = ServerParams {
+            process_id: 1234,
+            secret_key: 987654321,
+            ..Default::default()
+        };
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("987654321"));
+        assert!(debug.contains("[REDACTED]"));
     }
 }

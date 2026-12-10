@@ -1,25 +1,14 @@
 //! Standalone retry policy for operations that don't need a Connection.
 //!
 //! This module defines [`RetryPolicy`] which can be used to retry any async
-//! operation with exponential backoff. It's useful for retrying connection
-//! establishment itself, or for custom retry logic in application code.
+//! operation with exponential backoff and jitter.
 
 use std::future::Future;
 use std::time::Duration;
 
+use super::config::apply_jitter;
+
 /// A standalone retry policy that can be used without a Connection.
-///
-/// Useful for retrying connection establishment itself, or for custom
-/// retry logic in application code.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let policy = RetryPolicy::exponential_backoff(5, Duration::from_millis(100), Duration::from_secs(5));
-/// let result = policy.retry(|| async {
-///     some_fallible_operation().await
-/// }).await?;
-/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RetryPolicy {
@@ -73,25 +62,28 @@ impl RetryPolicy {
         }
     }
 
-    /// Execute an async operation with this retry policy.
+    /// Execute an async operation with this retry policy, retrying on all errors.
     ///
-    /// The operation is retried if it returns an error. All errors are retried
-    /// (no classification — use [`crate::Connection::with_retry`] for smart
-    /// retry based on error class).
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let policy = RetryPolicy::exponential_backoff(3, Duration::from_millis(100), Duration::from_secs(5));
-    /// let result = policy.retry(|| async {
-    ///     some_fallible_operation().await
-    /// }).await?;
-    /// ```
+    /// Prefer [`RetryPolicy::retry_if`] when permanent errors (such as invalid
+    /// credentials or configuration errors) should fail fast without retrying.
     #[must_use = "retry errors should be checked"]
-    pub async fn retry<F, Fut, T, E>(&self, mut f: F) -> Result<T, E>
+    pub async fn retry<F, Fut, T, E>(&self, f: F) -> Result<T, E>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        self.retry_if(f, |_| true).await
+    }
+
+    /// Execute an async operation with this retry policy, retrying only when
+    /// `should_retry(&err)` returns `true`.
+    #[must_use = "retry errors should be checked"]
+    pub async fn retry_if<F, Fut, P, T, E>(&self, mut f: F, mut should_retry: P) -> Result<T, E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        P: FnMut(&E) -> bool,
         E: std::fmt::Display,
     {
         let mut attempt = 0;
@@ -101,11 +93,11 @@ impl RetryPolicy {
             match f().await {
                 Ok(result) => return Ok(result),
                 Err(err) => {
-                    if attempt >= self.max_attempts {
+                    if attempt >= self.max_attempts || !should_retry(&err) {
                         return Err(err);
                     }
 
-                    let delay = self.delay_for_attempt(attempt);
+                    let delay = self.delay_for_attempt_jittered(attempt);
                     #[cfg(feature = "tracing")]
                     tracing::debug!(
                         attempt = attempt,
@@ -119,13 +111,20 @@ impl RetryPolicy {
         }
     }
 
-    /// Calculate the delay for a given attempt number (1-based).
+    /// Calculate the base delay for a given attempt number (1-based).
     ///
-    /// Uses exponential backoff: initial_delay * 2^(attempt-1), capped at max_delay.
+    /// Uses exponential backoff: `initial_delay * 2^(attempt-1)` with saturating
+    /// arithmetic, capped at `max_delay`.
     pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
         let multiplier = 2u32.saturating_pow(attempt.saturating_sub(1));
-        let delay = self.initial_delay * multiplier;
-        delay.min(self.max_delay)
+        self.initial_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay)
+    }
+
+    /// Calculate the backoff delay with ±25% random jitter.
+    pub fn delay_for_attempt_jittered(&self, attempt: u32) -> Duration {
+        apply_jitter(self.delay_for_attempt(attempt), self.max_delay)
     }
 }
 
@@ -144,8 +143,6 @@ async fn sleep(duration: Duration) {
 
     #[cfg(not(feature = "tokio-transport"))]
     {
-        // Fallback for native non-tokio builds: block the current thread
-        // instead of busy-yielding and burning CPU during backoff.
         std::thread::sleep(duration);
     }
 }
@@ -199,26 +196,15 @@ mod tests {
             Duration::from_secs(5),
         );
 
-        // attempt 1: 100ms * 2^0 = 100ms
         assert_eq!(policy.delay_for_attempt(1), Duration::from_millis(100));
-
-        // attempt 2: 100ms * 2^1 = 200ms
         assert_eq!(policy.delay_for_attempt(2), Duration::from_millis(200));
-
-        // attempt 3: 100ms * 2^2 = 400ms
         assert_eq!(policy.delay_for_attempt(3), Duration::from_millis(400));
-
-        // attempt 4: 100ms * 2^3 = 800ms
         assert_eq!(policy.delay_for_attempt(4), Duration::from_millis(800));
-
-        // attempt 5: 100ms * 2^4 = 1600ms
         assert_eq!(policy.delay_for_attempt(5), Duration::from_millis(1600));
-
-        // attempt 6: 100ms * 2^5 = 3200ms
         assert_eq!(policy.delay_for_attempt(6), Duration::from_millis(3200));
-
-        // attempt 7: 100ms * 2^6 = 5000ms (capped at max_delay)
         assert_eq!(policy.delay_for_attempt(7), Duration::from_secs(5));
+        // High attempt numbers must not panic on Duration * u32 overflow.
+        assert_eq!(policy.delay_for_attempt(50), Duration::from_secs(5));
     }
 
     #[test]
@@ -273,5 +259,22 @@ mod tests {
             .await;
         assert_eq!(result, Err("always fails"));
         assert_eq!(call_count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_retry_if_stops_on_permanent_error() {
+        let policy = RetryPolicy::fixed_delay(5, Duration::from_millis(1));
+        let mut call_count = 0;
+        let result: Result<i32, &str> = policy
+            .retry_if(
+                || {
+                    call_count += 1;
+                    async { Err("auth failed") }
+                },
+                |e| *e == "transient",
+            )
+            .await;
+        assert_eq!(result, Err("auth failed"));
+        assert_eq!(call_count, 1);
     }
 }

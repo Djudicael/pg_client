@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_concurrency::future::Race;
@@ -8,7 +11,9 @@ use wasip3::sockets::{
         Ipv6SocketAddress, TcpSocket,
     },
 };
-use wit_bindgen::rt::async_support::{FutureReader, StreamReader, StreamResult, StreamWriter};
+use wit_bindgen::rt::async_support::{
+    FutureReader, StreamRead, StreamReader, StreamResult, StreamWriter,
+};
 
 use super::error::TransportError;
 use super::AsyncTransport;
@@ -18,16 +23,79 @@ use crate::tracing_ext::TARGET_TRANSPORT;
 
 type SocketResult = Result<(), ErrorCode>;
 
+const DEFAULT_WASI_READ_CAP: usize = 8192;
+const MAX_IDLE_WASI_BUF_CAP: usize = 256 * 1024;
+
+/// Cancel-safe wrapper around a WASI 0.3 `StreamRead<u8>`.
+///
+/// Dropping a raw `wit_bindgen::rt::async_support::StreamRead` cancels the
+/// in-flight stream read but discards any `(StreamResult::Complete(n), buf)`
+/// payload that raced with cancellation. On a byte-oriented TCP/TLS transport,
+/// losing even a single byte permanently desynchronizes protocol or TLS framing.
+///
+/// If this future is dropped before completing, `Drop` invokes
+/// `StreamRead::cancel()` explicitly and stashes any received bytes (as well as
+/// the reusable scratch buffer) back into `WasiTcpTransport::read_buf` so the
+/// next `read()` delivers them with zero data loss and zero extra allocation.
+struct CancelSafeStreamRead<'a> {
+    read: StreamRead<'a, u8>,
+    read_buf: &'a mut Vec<u8>,
+    read_pos: &'a mut usize,
+    completed: bool,
+}
+
+impl Future for CancelSafeStreamRead<'_> {
+    type Output = (StreamResult, Vec<u8>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self` is pinned and `self.read` is never moved out of `self`
+        // (neither here nor in `Drop`).
+        let this = unsafe { self.get_unchecked_mut() };
+        let read = unsafe { Pin::new_unchecked(&mut this.read) };
+        match read.poll(cx) {
+            Poll::Ready(result) => {
+                this.completed = true;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for CancelSafeStreamRead<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // SAFETY: `self.read` is never moved out. If `poll` was called, `self`
+        // was pinned and is now being dropped in place; if `poll` was never
+        // called, `StreamRead::cancel()` safely extracts the buffer from its
+        // `Start` state without issuing a host cancel intrinsic.
+        let (_status, mut data) = unsafe { Pin::new_unchecked(&mut self.read) }.cancel();
+        if data.is_empty() && data.capacity() > MAX_IDLE_WASI_BUF_CAP {
+            data.shrink_to(DEFAULT_WASI_READ_CAP);
+        }
+        *self.read_buf = data;
+        *self.read_pos = 0;
+    }
+}
+
 /// WASI 0.3 TCP transport using native asynchronous socket streams.
 #[derive(Debug)]
 pub struct WasiTcpTransport {
-    _socket: TcpSocket,
+    socket: TcpSocket,
     input: Option<StreamReader<u8>>,
     input_done: Option<FutureReader<SocketResult>>,
     output: Option<StreamWriter<u8>>,
     output_done: Option<FutureReader<SocketResult>>,
     pending_read_error: Option<TransportError>,
     read_eof: bool,
+    // Reusable read buffer (eliminates per-read Vec allocation on WASI and
+    // preserves any bytes that race with read cancellation).
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    // Reusable write buffer (reclaimed on short/failed writes).
+    write_buf: Vec<u8>,
 }
 
 impl WasiTcpTransport {
@@ -36,6 +104,15 @@ impl WasiTcpTransport {
     /// Every resolved IPv4 and IPv6 address is attempted in resolver order.
     /// Numeric IP addresses bypass DNS resolution.
     pub async fn connect(host: &str, port: u16) -> Result<Self, TransportError> {
+        Self::connect_with_keepalive(host, port, None).await
+    }
+
+    /// Establish a TCP connection with optional TCP keepalive idle duration.
+    pub async fn connect_with_keepalive(
+        host: &str,
+        port: u16,
+        keepalive: Option<Duration>,
+    ) -> Result<Self, TransportError> {
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_TRANSPORT, host = %host, port, "Connecting to PostgreSQL via TCP (WASI 0.3)");
 
@@ -54,6 +131,11 @@ impl WasiTcpTransport {
                 }
             };
 
+            if let Some(idle) = keepalive {
+                let _ = socket.set_keep_alive_enabled(true);
+                let _ = socket.set_keep_alive_idle_time(duration_to_wasi(idle));
+            }
+
             match socket.connect(address).await {
                 Ok(()) => {
                     let (input, input_done) = socket.receive();
@@ -64,13 +146,16 @@ impl WasiTcpTransport {
                     tracing::info!(target: TARGET_TRANSPORT, host = %host, port, "TCP connection established (WASI 0.3)");
 
                     return Ok(Self {
-                        _socket: socket,
+                        socket,
                         input: Some(input),
                         input_done: Some(input_done),
                         output: Some(output),
                         output_done: Some(output_done),
                         pending_read_error: None,
                         read_eof: false,
+                        read_buf: Vec::with_capacity(DEFAULT_WASI_READ_CAP),
+                        read_pos: 0,
+                        write_buf: Vec::with_capacity(DEFAULT_WASI_READ_CAP),
                     });
                 }
                 Err(error) => {
@@ -86,6 +171,25 @@ impl WasiTcpTransport {
                 host: host.to_string(),
             }),
         )
+    }
+
+    /// Enable or disable TCP keepalive on an already-connected WASI socket.
+    pub fn set_keepalive(&self, keepalive: Option<Duration>) -> Result<(), TransportError> {
+        match keepalive {
+            Some(idle) => {
+                self.socket
+                    .set_keep_alive_enabled(true)
+                    .map_err(map_socket_error)?;
+                self.socket
+                    .set_keep_alive_idle_time(duration_to_wasi(idle))
+                    .map_err(map_socket_error)?;
+                Ok(())
+            }
+            None => self
+                .socket
+                .set_keep_alive_enabled(false)
+                .map_err(map_socket_error),
+        }
     }
 
     async fn receive_status(&mut self) -> Result<(), TransportError> {
@@ -139,6 +243,23 @@ impl AsyncTransport for WasiTcpTransport {
         if buf.is_empty() {
             return Ok(0);
         }
+
+        // Serve any buffered bytes from a previous WASI stream read first.
+        if self.read_pos < self.read_buf.len() {
+            let available = &self.read_buf[self.read_pos..];
+            let to_copy = buf.len().min(available.len());
+            buf[..to_copy].copy_from_slice(&available[..to_copy]);
+            self.read_pos += to_copy;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+                if self.read_buf.capacity() > MAX_IDLE_WASI_BUF_CAP {
+                    self.read_buf.shrink_to(DEFAULT_WASI_READ_CAP);
+                }
+            }
+            return Ok(to_copy);
+        }
+
         if let Some(error) = self.pending_read_error.take() {
             return Err(error);
         }
@@ -150,10 +271,29 @@ impl AsyncTransport for WasiTcpTransport {
             let Some(input) = self.input.as_mut() else {
                 return Ok(0);
             };
-            let (status, data) = input.read(Vec::with_capacity(buf.len())).await;
+            let mut scratch = std::mem::take(&mut self.read_buf);
+            scratch.clear();
+            let desired_cap = buf.len().max(DEFAULT_WASI_READ_CAP);
+            if scratch.capacity() < desired_cap {
+                scratch.reserve(desired_cap - scratch.len());
+            }
+            let (status, data) = CancelSafeStreamRead {
+                read: input.read(scratch),
+                read_buf: &mut self.read_buf,
+                read_pos: &mut self.read_pos,
+                completed: false,
+            }
+            .await;
             let bytes_read = data.len();
-            debug_assert!(bytes_read <= buf.len());
-            buf[..bytes_read].copy_from_slice(&data);
+            let to_copy = bytes_read.min(buf.len());
+            buf[..to_copy].copy_from_slice(&data[..to_copy]);
+            self.read_buf = data;
+            if to_copy == bytes_read {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            } else {
+                self.read_pos = to_copy;
+            }
 
             match status {
                 StreamResult::Complete(reported) => {
@@ -163,15 +303,15 @@ impl AsyncTransport for WasiTcpTransport {
                     if bytes_read == 0 {
                         continue;
                     }
-                    return Ok(bytes_read);
+                    return Ok(to_copy);
                 }
                 StreamResult::Dropped => {
                     let terminal = self.receive_status().await;
-                    return self.finish_read(bytes_read, terminal);
+                    return self.finish_read(to_copy, terminal);
                 }
                 StreamResult::Cancelled => {
                     return self.finish_read(
-                        bytes_read,
+                        to_copy,
                         Err(TransportError::Io(
                             "WASI 0.3 receive operation was cancelled".to_string(),
                         )),
@@ -189,7 +329,10 @@ impl AsyncTransport for WasiTcpTransport {
         let Some(output) = self.output.as_mut() else {
             return Err(TransportError::ConnectionReset);
         };
-        let (status, _) = output.write(buf.to_vec()).await;
+        let mut scratch = std::mem::take(&mut self.write_buf);
+        scratch.clear();
+        scratch.extend_from_slice(buf);
+        let (status, _) = output.write(scratch).await;
 
         match status {
             StreamResult::Complete(written) => Ok(written),
@@ -212,8 +355,14 @@ impl AsyncTransport for WasiTcpTransport {
         let Some(output) = self.output.as_mut() else {
             return Err(TransportError::ConnectionReset);
         };
-        let remaining = output.write_all(buf.to_vec()).await;
+        let mut scratch = std::mem::take(&mut self.write_buf);
+        scratch.clear();
+        scratch.extend_from_slice(buf);
+        let remaining = output.write_all(scratch).await;
         if remaining.is_empty() {
+            if remaining.capacity() <= MAX_IDLE_WASI_BUF_CAP {
+                self.write_buf = remaining;
+            }
             return Ok(());
         }
 
@@ -259,9 +408,19 @@ pub async fn connect_with_timeout(
     port: u16,
     timeout: Option<Duration>,
 ) -> Result<WasiTcpTransport, TransportError> {
+    connect_with_options(host, port, timeout, None).await
+}
+
+/// Connect with optional timeout and TCP keepalive idle duration.
+pub async fn connect_with_options(
+    host: &str,
+    port: u16,
+    timeout: Option<Duration>,
+    keepalive: Option<Duration>,
+) -> Result<WasiTcpTransport, TransportError> {
     match timeout {
         Some(duration) => {
-            let connect = WasiTcpTransport::connect(host, port);
+            let connect = WasiTcpTransport::connect_with_keepalive(host, port, keepalive);
             let timeout = async {
                 wasip3::clocks::monotonic_clock::wait_for(duration_to_wasi(duration)).await;
                 Err(TransportError::Timeout)
@@ -273,7 +432,7 @@ pub async fn connect_with_timeout(
             }
             result
         }
-        None => WasiTcpTransport::connect(host, port).await,
+        None => WasiTcpTransport::connect_with_keepalive(host, port, keepalive).await,
     }
 }
 

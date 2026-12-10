@@ -564,28 +564,52 @@ async fn test_pool_drop_based_return() {
         .await
         .expect("pool creation should succeed");
 
-    // Acquire and drop (without calling release)
+    // Acquire, open a transaction, and drop without calling release.
+    // Dropping a guard with an open transaction must discard the connection so
+    // the open transaction is never leaked to the next pool consumer.
     {
         let mut guard = pool.acquire().await.expect("acquire should succeed");
         guard.execute("BEGIN").await.expect("BEGIN");
-        // Drop without release — connection goes back to pool without async cleanup
         drop(guard);
     }
 
-    // The connection should be back in the idle queue (Drop pushes it back)
     let status = pool.status();
     assert_eq!(
-        status.idle, 1,
-        "connection should be returned to idle on drop"
+        status.idle, 0,
+        "connection dropped mid-transaction must be discarded instead of returned to idle"
     );
 
-    // Next acquire should work (may need cleanup, but the connection is usable)
+    // Next acquire gets a fresh, clean connection in Idle transaction state.
     {
         let mut guard = pool
             .acquire()
             .await
-            .expect("acquire after drop should succeed");
-        // The dirty transaction state should be cleaned up by the pool
+            .expect("acquire after dirty drop should succeed");
+        assert_eq!(
+            guard.transaction_status(),
+            wasi_pg_client::TransactionStatus::Idle,
+            "next acquired connection must not inherit an open transaction"
+        );
+        guard.query("SELECT 1").await.expect("query should succeed");
+        // Dropping a clean connection returns it to idle (marked for reset on next acquire).
+        drop(guard);
+    }
+
+    let status = pool.status();
+    assert_eq!(
+        status.idle, 1,
+        "clean connection dropped without release should be returned to idle"
+    );
+
+    {
+        let mut guard = pool
+            .acquire()
+            .await
+            .expect("acquire after clean drop should succeed");
+        assert_eq!(
+            guard.transaction_status(),
+            wasi_pg_client::TransactionStatus::Idle
+        );
         guard.query("SELECT 1").await.expect("query should succeed");
         guard.release().await;
     }

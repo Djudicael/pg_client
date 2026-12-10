@@ -6,17 +6,16 @@
 
 use std::sync::Arc;
 
-use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 use fallible_iterator::FallibleIterator;
 
-use crate::connection::Connection;
+use crate::connection::{Connection, ConnectionState};
 use crate::error::{PgError, PgServerError, Result};
+use crate::protocol::{BackendMessage, FrontendMessage, TransactionStatus};
 use crate::query::result::{CommandTag, ExecuteResult, QueryResult};
 use crate::query::row::{FieldDescription, Row};
-use crate::transport::AsyncTransport;
 
 #[cfg(feature = "tracing")]
-use crate::tracing_ext::{truncate_str, TARGET_QUERY};
+use crate::tracing_ext::TARGET_QUERY;
 
 pub mod cache;
 pub mod cursor;
@@ -118,11 +117,12 @@ impl std::fmt::Display for Notice {
 // ---------------------------------------------------------------------------
 
 impl Connection {
-    /// Execute a SQL query that returns rows.
+    /// Execute a SQL query that returns a single result set.
     ///
     /// This is a convenience method that collects all rows into a
     /// [`QueryResult`]. For streaming results one row at a time, use
-    /// [`Connection::query_stream`] instead.
+    /// [`Connection::query_stream`]. For multi-statement SQL strings that
+    /// produce multiple result sets, use [`Connection::batch_execute`].
     ///
     /// # Example
     /// ```ignore
@@ -146,20 +146,25 @@ impl Connection {
 
     /// Execute a SQL statement that does not return rows.
     ///
-    /// Returns the number of rows affected where applicable.
+    /// Returns the number of rows affected where applicable. Any rows produced
+    /// by the statement are discarded without buffering.
     #[must_use = "execute results should be checked for errors"]
     pub async fn execute(&mut self, sql: &str) -> Result<ExecuteResult> {
-        let result = self.query(sql).await?;
-        Ok(ExecuteResult::new(result.command_tag().clone()))
+        let stream = self.query_stream(sql).await?;
+        let tag = stream.consume().await?;
+        Ok(ExecuteResult::new(tag))
     }
 
     /// Execute a query and return at most one row.
     ///
-    /// Returns `None` if the query returns zero rows.
+    /// Returns `None` if the query returns zero rows. Any additional rows are
+    /// drained without buffering them in memory.
     #[must_use = "query results should be checked for errors"]
     pub async fn query_one(&mut self, sql: &str) -> Result<Option<Row>> {
-        let result = self.query(sql).await?;
-        Ok(result.into_rows().into_iter().next())
+        let mut stream = self.query_stream(sql).await?;
+        let first = stream.next().await?;
+        let _ = stream.consume().await?;
+        Ok(first)
     }
 
     /// Execute a query, invoking `f` for each row as it arrives.
@@ -186,13 +191,10 @@ impl Connection {
     /// Returns a [`QueryResult`] for each statement that produces one.
     #[must_use = "batch results should be checked for errors"]
     pub async fn batch_execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        self.ensure_ready().await?;
         self.transition(ConnectionState::ActiveSimpleQuery)?;
 
-        self.codec
-            .send(
-                &mut self.transport,
-                &FrontendMessage::Query { sql: sql.into() },
-            )
+        self.send_msg(&FrontendMessage::Query { sql: sql.into() })
             .await?;
 
         let mut results = Vec::new();
@@ -200,7 +202,7 @@ impl Connection {
         let mut current_rows: Vec<Row> = Vec::new();
 
         loop {
-            let msg = self.codec.read_message(&mut self.transport).await?;
+            let msg = self.read_msg().await?;
             if self.handle_async_message(&msg) {
                 continue;
             }
@@ -210,11 +212,10 @@ impl Connection {
                     current_rows.clear();
                 }
                 BackendMessage::DataRow(body) => {
-                    let values = read_data_row(body)?;
-                    current_rows.push(Row::new(
+                    current_rows.push(Row::from_data_row(
                         current_columns.clone().unwrap_or_default(),
-                        values,
-                    ));
+                        body,
+                    )?);
                 }
                 BackendMessage::CommandComplete(body) => {
                     let tag = CommandTag::new(body.tag().unwrap_or("").into());
@@ -225,6 +226,8 @@ impl Connection {
                     ));
                 }
                 BackendMessage::EmptyQueryResponse => {
+                    current_rows.clear();
+                    current_columns = None;
                     results.push(QueryResult::new(
                         Vec::new(),
                         CommandTag::new("".into()),
@@ -234,13 +237,19 @@ impl Connection {
                 BackendMessage::ErrorResponse(body) => {
                     let server_err = PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                     self.read_until_ready().await?;
-                    self.state = ConnectionState::Idle;
-                    return Err(PgError::Server(Box::new(server_err)));
+                    let err = PgError::Server(Box::new(server_err));
+                    self.mark_broken_if_needed(&err);
+                    return Err(err);
+                }
+                BackendMessage::CopyInResponse(_) => {
+                    self.health.mark_broken();
+                    self.state = ConnectionState::Closed;
+                    return Err(PgError::Protocol(crate::protocol::ProtocolError::ProtocolViolation("unexpected CopyInResponse during batch_execute; use Connection::copy_in instead".into())));
                 }
                 BackendMessage::ReadyForQuery(body) => {
-                    self.transaction_status = TransactionStatus::from_u8(body.status())
+                    let status = TransactionStatus::from_u8(body.status())
                         .unwrap_or(TransactionStatus::Idle);
-                    self.state = ConnectionState::Idle;
+                    self.on_ready_for_query(status);
                     break;
                 }
                 _ => {}
@@ -274,22 +283,19 @@ impl Connection {
     #[must_use = "stream results should be checked for errors"]
     pub async fn query_stream(&mut self, sql: &str) -> Result<stream::RowStream<'_>> {
         #[cfg(feature = "tracing")]
-        tracing::debug!(target: TARGET_QUERY, sql_len = sql.len(), sql_truncated = %truncate_str(sql, 200), protocol = "simple", "Executing simple query");
+        tracing::debug!(
+            target: TARGET_QUERY,
+            sql_len = sql.len(),
+            protocol = "simple",
+            "Executing simple query"
+        );
         #[cfg(feature = "tracing")]
         tracing::trace!(target: TARGET_QUERY, sql = %sql, "Full SQL text");
 
-        // Ensure connection is in a clean state
-        if self.needs_recovery {
-            self.recover().await?;
-        }
-
+        self.ensure_ready().await?;
         self.transition(ConnectionState::Streaming)?;
 
-        self.codec
-            .send(
-                &mut self.transport,
-                &FrontendMessage::Query { sql: sql.into() },
-            )
+        self.send_msg(&FrontendMessage::Query { sql: sql.into() })
             .await?;
 
         Ok(stream::RowStream::new_simple(self))
@@ -303,59 +309,50 @@ impl Connection {
         params: &[&dyn crate::types::ToSql],
     ) -> Result<stream::RowStream<'_>> {
         #[cfg(feature = "tracing")]
-        tracing::debug!(target: TARGET_QUERY, sql_len = stmt.sql.len(), sql_truncated = %truncate_str(&stmt.sql, 200), statement = %stmt.name, "Executing prepared statement");
+        tracing::debug!(
+            target: TARGET_QUERY,
+            sql_len = stmt.sql.len(),
+            statement = %stmt.name,
+            param_count = params.len(),
+            "Executing prepared statement"
+        );
+        #[cfg(feature = "tracing")]
+        tracing::trace!(target: TARGET_QUERY, sql = %stmt.sql, "Full prepared SQL text");
 
-        if self.needs_recovery {
-            self.recover().await?;
-        }
-
+        self.validate_prepared_statement(stmt)?;
+        self.ensure_ready().await?;
+        let param_values = params::encode_params_binary(params, &stmt.param_types)?;
         self.transition(ConnectionState::Streaming)?;
 
-        let param_values = params::encode_params_binary(params, &stmt.param_types)?;
-
         // Bind (unnamed portal, named statement)
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Bind {
-                    portal: String::new(),
-                    statement: stmt.name.clone(),
-                    param_formats: vec![crate::protocol::FormatCode::Binary],
-                    params: param_values,
-                    result_formats: vec![crate::protocol::FormatCode::Binary],
-                },
-            )
-            .await?;
+        self.write_msg(&FrontendMessage::Bind {
+            portal: String::new(),
+            statement: stmt.name.clone(),
+            param_formats: vec![crate::protocol::FormatCode::Binary],
+            params: param_values,
+            result_formats: vec![crate::protocol::FormatCode::Binary],
+        })
+        .await?;
 
         // Describe portal
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Describe {
-                    variant: b'P',
-                    name: String::new(),
-                },
-            )
-            .await?;
+        self.write_msg(&FrontendMessage::Describe {
+            variant: b'P',
+            name: String::new(),
+        })
+        .await?;
 
         // Execute
-        self.codec
-            .encode_and_write(
-                &mut self.transport,
-                &FrontendMessage::Execute {
-                    portal: String::new(),
-                    max_rows: 0,
-                },
-            )
-            .await?;
+        self.write_msg(&FrontendMessage::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        })
+        .await?;
 
         // Sync
-        self.codec
-            .encode_and_write(&mut self.transport, &FrontendMessage::Sync)
-            .await?;
+        self.write_msg(&FrontendMessage::Sync).await?;
 
         // Flush the entire batch
-        self.transport.flush().await.map_err(PgError::Transport)?;
+        self.flush_transport().await?;
 
         // Use the prepared statement's column metadata
         Ok(stream::RowStream::new_extended_with_columns(
@@ -389,8 +386,6 @@ impl Connection {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-use crate::connection::ConnectionState;
-
 /// Convert a `RowDescriptionBody` into our `Vec<FieldDescription>`.
 pub(crate) fn read_row_description(
     body: crate::protocol::backend::RowDescriptionBody,
@@ -411,19 +406,6 @@ pub(crate) fn read_row_description(
     Ok(fields)
 }
 
-/// Convert a `DataRowBody` into a `Vec<Option<Vec<u8>>>`.
-pub(crate) fn read_data_row(
-    body: crate::protocol::backend::DataRowBody,
-) -> Result<Vec<Option<Vec<u8>>>> {
-    let buf = body.buffer();
-    let mut values = Vec::new();
-    let mut iter = body.ranges();
-    while let Some(range) = iter.next()? {
-        values.push(range.map(|r| buf[r].to_vec()));
-    }
-    Ok(values)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -431,30 +413,9 @@ pub(crate) fn read_data_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{Codec, ServerParams};
-    use crate::config::Config;
-    use crate::connection::ConnectionState;
-    use crate::transport::{BufferedTransport, ClientTransport, MockTransport, PgTransport};
-    use std::collections::VecDeque;
 
     fn make_connection(read_data: Vec<u8>) -> Connection {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(read_data),
-        )));
-        Connection {
-            transport,
-            codec: Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        }
+        Connection::from_mock_data(read_data)
     }
 
     pub(crate) fn build_row_description_msg(fields: &[(&str, u32)]) -> Vec<u8> {

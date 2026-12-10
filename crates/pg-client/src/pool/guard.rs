@@ -20,6 +20,8 @@ pub(crate) struct AcquiredConnection {
     pub(crate) connection: Connection,
     /// When this connection was originally created.
     pub(crate) created_at: Instant,
+    /// Total number of times this connection has been acquired.
+    pub(crate) acquire_count: u64,
 }
 
 /// A guard that holds a connection acquired from the pool.
@@ -29,16 +31,17 @@ pub(crate) struct AcquiredConnection {
 ///
 /// # Cleanup
 ///
-/// When the guard is dropped, the connection is returned to the pool.
-/// However, `Drop` cannot be async, so the connection state cleanup
-/// (ROLLBACK, `before_return` hook) cannot be performed in Drop.
+/// **Prefer calling `guard.release().await`** so the pool can asynchronously
+/// reset the connection (`ROLLBACK`, `DISCARD ALL` / `before_return` hook)
+/// and reuse it cleanly.
 ///
-/// **You should prefer `guard.release().await`** over relying on Drop.
-/// The async `release()` method properly cleans up the connection state
-/// before returning it to the pool.
-///
-/// If the guard is dropped without calling `release()`, the connection
-/// is returned to the pool but may need cleanup on the next `acquire()`.
+/// If a `PoolGuard` is dropped without calling `release().await`:
+/// - If the connection is in a dirty state (open or aborted transaction,
+///   incomplete stream/COPY needing recovery, abandoned transaction/portal, or
+///   broken transport), it is **discarded immediately** so dirty state and open
+///   transactions never leak to the next pool user.
+/// - If the connection is cleanly idle, it is returned to the idle queue marked
+///   for reset on the next `acquire()`.
 #[non_exhaustive]
 pub struct PoolGuard<'a> {
     pool: &'a Pool,
@@ -53,6 +56,7 @@ impl<'a> PoolGuard<'a> {
             acquired: Some(AcquiredConnection {
                 connection: pooled.connection,
                 created_at: pooled.created_at,
+                acquire_count: pooled.acquire_count,
             }),
         }
     }
@@ -64,6 +68,7 @@ impl<'a> PoolGuard<'a> {
             acquired: Some(AcquiredConnection {
                 connection,
                 created_at: Instant::now(),
+                acquire_count: 1,
             }),
         }
     }
@@ -82,8 +87,8 @@ impl<'a> PoolGuard<'a> {
     /// Explicitly release the connection back to the pool.
     ///
     /// This is the **preferred** way to return a connection. It performs
-    /// async cleanup (ROLLBACK if in transaction, `before_return` hook)
-    /// before returning the connection.
+    /// async cleanup (ROLLBACK if in transaction, `DISCARD ALL` / `before_return`
+    /// hook) before returning the connection to the idle queue.
     ///
     /// After calling this, the guard is consumed and cannot be used again.
     pub async fn release(mut self) {
@@ -103,11 +108,14 @@ impl<'a> PoolGuard<'a> {
     /// LISTEN) that should not be reused by other pool users.
     pub fn detach(mut self) -> Connection {
         let acquired = self.acquired.take().expect("PoolGuard already released");
-        // Decrement active count
-        let mut inner = self.pool.inner.lock();
-        inner.active_count = inner.active_count.saturating_sub(1);
-        drop(inner);
-        self.pool.notify_waiters();
+        let waiter = {
+            let mut inner = self.pool.inner.lock();
+            inner.active_count = inner.active_count.saturating_sub(1);
+            inner.pop_waiter()
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(());
+        }
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_POOL, "Detaching connection from pool");
         acquired.connection
@@ -119,7 +127,6 @@ impl<'a> PoolGuard<'a> {
     }
 }
 
-// Deref to Connection for ergonomic use
 impl<'a> Deref for PoolGuard<'a> {
     type Target = Connection;
 
@@ -145,64 +152,60 @@ impl<'a> DerefMut for PoolGuard<'a> {
 impl<'a> Drop for PoolGuard<'a> {
     fn drop(&mut self) {
         if let Some(acquired) = self.acquired.take() {
-            // Drop cannot be async. We do the best we can:
-            // 1. Decrement the active count (sync)
             let mut inner = self.pool.inner.lock();
             inner.active_count = inner.active_count.saturating_sub(1);
 
-            // 2. Check connection state. If the connection is not idle (e.g.,
-            //    mid-query, CopyIn, CopyOut, Streaming), we cannot safely
-            //    return it to the pool. Discard it instead.
-            //
-            //    Note: we intentionally do NOT check transaction_status here.
-            //    A connection with an open transaction (InTransaction) is
-            //    still in Idle state — the pool's reset_connection() will
-            //    roll it back on the next acquire. Users should prefer
-            //    guard.release().await for proper cleanup.
-            if !acquired.connection.is_idle() {
+            // Discard if the pool is closed OR the connection is not cleanly
+            // idle (e.g., open/aborted transaction, needs_recovery,
+            // needs_rollback, abandoned portals, or broken transport).
+            if inner.closed || !acquired.connection.is_clean_for_pool() {
                 #[cfg(feature = "tracing")]
-                tracing::warn!(
-                    target: TARGET_POOL,
-                    "PoolGuard dropped with dirty connection (not idle). \
-                     Connection discarded. Prefer guard.release().await for proper cleanup."
-                );
-                // Don't push back; the Connection's own Drop will set state to
-                // Closed and handle socket shutdown.
+                if !inner.closed && !std::thread::panicking() {
+                    tracing::warn!(
+                        target: TARGET_POOL,
+                        state = ?acquired.connection.state(),
+                        tx_status = ?acquired.connection.transaction_status(),
+                        needs_recovery = acquired.connection.needs_recovery(),
+                        needs_rollback = acquired.connection.needs_rollback(),
+                        "PoolGuard dropped with dirty connection; discarding connection. \
+                         Prefer guard.release().await for proper cleanup."
+                    );
+                }
+                let waiter = inner.pop_waiter();
                 drop(inner);
-                self.pool.notify_waiters();
+                if let Some(tx) = waiter {
+                    let _ = tx.try_send(());
+                }
                 drop(acquired);
                 return;
             }
 
-            // 3. If the pool was closed while this guard was checked out,
-            //    discard the connection instead of returning it to idle storage.
-            if inner.closed {
-                drop(inner);
-                self.pool.notify_waiters();
-                drop(acquired);
-                return;
-            }
-
-            // 4. Connection is idle — safe to return to the pool.
+            // Connection is cleanly idle; return to pool marked `needs_reset`
+            // so the next acquire runs reset_connection before handing it out.
             let now = Instant::now();
             inner.idle.push_back(PooledConnection {
                 connection: acquired.connection,
                 created_at: acquired.created_at,
                 last_used_at: now,
-                acquire_count: 0,
+                acquire_count: acquired.acquire_count,
+                needs_reset: true,
             });
-
-            // 5. Warn because Drop-based return skips async cleanup hooks.
+            let waiter = inner.pop_waiter();
+            drop(inner);
 
             #[cfg(feature = "tracing")]
-            tracing::warn!(
-                target: TARGET_POOL,
-                "PoolGuard dropped without calling release().await. \
-                 Connection returned to pool but may need cleanup on next acquire. \
-                 Prefer guard.release().await for proper cleanup."
-            );
-            drop(inner);
-            self.pool.notify_waiters();
+            if !std::thread::panicking() {
+                tracing::warn!(
+                    target: TARGET_POOL,
+                    "PoolGuard dropped without calling release().await. \
+                     Connection returned to pool and marked for reset on next acquire. \
+                     Prefer guard.release().await for proper cleanup."
+                );
+            }
+
+            if let Some(tx) = waiter {
+                let _ = tx.try_send(());
+            }
         }
     }
 }

@@ -355,8 +355,10 @@ mod tests {
 
     #[test]
     fn test_i32_does_not_accept_int2() {
-        assert!(!i32::accepts(&Type::INT2));
-        assert!(i32::accepts(&Type::INT4));
+        assert!(!<i32 as ToSql>::accepts(&Type::INT2));
+        assert!(<i32 as ToSql>::accepts(&Type::INT4));
+        assert!(!<i32 as FromSql>::accepts(&Type::INT2));
+        assert!(<i32 as FromSql>::accepts(&Type::INT4));
     }
 
     #[test]

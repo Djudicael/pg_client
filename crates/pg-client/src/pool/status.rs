@@ -3,6 +3,7 @@
 pub struct PoolStatus {
     pub idle: usize,
     pub active: usize,
+    pub pending: usize,
     pub total_created: u64,
     pub max_size: usize,
     pub closed: bool,
@@ -10,7 +11,7 @@ pub struct PoolStatus {
 
 impl PoolStatus {
     pub fn total(&self) -> usize {
-        self.idle + self.active
+        self.idle + self.active + self.pending
     }
 
     pub fn available(&self) -> usize {
@@ -27,11 +28,12 @@ mod tests {
         let status = PoolStatus {
             idle: 3,
             active: 5,
+            pending: 2,
             total_created: 10,
             max_size: 20,
             closed: false,
         };
-        assert_eq!(status.total(), 8);
+        assert_eq!(status.total(), 10);
     }
 
     #[test]
@@ -39,6 +41,7 @@ mod tests {
         let status = PoolStatus {
             idle: 3,
             active: 5,
+            pending: 0,
             total_created: 10,
             max_size: 20,
             closed: false,
@@ -51,6 +54,7 @@ mod tests {
         let status = PoolStatus {
             idle: 10,
             active: 15,
+            pending: 1,
             total_created: 25,
             max_size: 20,
             closed: false,

@@ -12,6 +12,9 @@ const DEFAULT_READ_CAPACITY: usize = 8192;
 /// Default write buffer capacity (8 KiB).
 const DEFAULT_WRITE_CAPACITY: usize = 8192;
 
+/// Shrink idle read/write buffers back to baseline when capacity exceeds this (256 KiB).
+const MAX_IDLE_CAPACITY: usize = 256 * 1024;
+
 /// A buffered transport wrapper that adds read and write buffering.
 ///
 /// This struct wraps an `AsyncTransport` and adds buffers to reduce the
@@ -25,9 +28,11 @@ pub struct BufferedTransport<T: AsyncTransport> {
     read_buf: Vec<u8>,
     read_pos: usize,
     read_len: usize,
+    initial_read_cap: usize,
 
     // Write buffer: data written by the caller but not yet flushed to inner.
     write_buf: Vec<u8>,
+    initial_write_cap: usize,
 }
 
 impl<T: AsyncTransport> BufferedTransport<T> {
@@ -38,12 +43,15 @@ impl<T: AsyncTransport> BufferedTransport<T> {
 
     /// Creates a new `BufferedTransport` with custom buffer capacities.
     pub fn with_capacity(inner: T, read_cap: usize, write_cap: usize) -> Self {
+        let read_cap = read_cap.max(1);
         Self {
             inner,
             read_buf: vec![0; read_cap],
             read_pos: 0,
             read_len: 0,
+            initial_read_cap: read_cap,
             write_buf: Vec::with_capacity(write_cap),
+            initial_write_cap: write_cap,
         }
     }
 
@@ -66,9 +74,19 @@ impl<T: AsyncTransport> BufferedTransport<T> {
     /// Called automatically when the read buffer is exhausted or fragmented.
     fn compact_read(&mut self) {
         if self.read_pos > 0 {
-            self.read_buf.copy_within(self.read_pos..self.read_len, 0);
-            self.read_len -= self.read_pos;
-            self.read_pos = 0;
+            if self.read_pos == self.read_len {
+                self.read_pos = 0;
+                self.read_len = 0;
+            } else {
+                self.read_buf.copy_within(self.read_pos..self.read_len, 0);
+                self.read_len -= self.read_pos;
+                self.read_pos = 0;
+            }
+        }
+        if self.read_len == 0 && self.read_buf.len() > MAX_IDLE_CAPACITY {
+            self.read_buf
+                .resize(self.initial_read_cap.max(DEFAULT_READ_CAPACITY), 0);
+            self.read_buf.shrink_to_fit();
         }
     }
 
@@ -84,19 +102,32 @@ impl<T: AsyncTransport> BufferedTransport<T> {
     /// Flush the write buffer to the inner transport.
     async fn flush_write(&mut self) -> Result<(), TransportError> {
         if !self.write_buf.is_empty() {
-            self.inner.write_all(&self.write_buf).await?;
+            let result = self.inner.write_all(&self.write_buf).await;
             self.write_buf.clear();
+            if self.write_buf.capacity() > MAX_IDLE_CAPACITY {
+                self.write_buf
+                    .shrink_to(self.initial_write_cap.max(DEFAULT_WRITE_CAPACITY));
+            }
+            result?;
         }
         Ok(())
     }
 }
 
 impl<T: AsyncTransport> AsyncTransport for BufferedTransport<T> {
+    fn is_secure(&self) -> bool {
+        self.inner.is_secure()
+    }
+
     fn tls_server_end_point(&self) -> Option<Vec<u8>> {
         self.inner.tls_server_end_point()
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         // If there's buffered data, return it immediately (no I/O)
         if self.read_pos < self.read_len {
             let available = &self.read_buf[self.read_pos..self.read_len];
@@ -111,9 +142,10 @@ impl<T: AsyncTransport> AsyncTransport for BufferedTransport<T> {
             return Ok(n);
         }
 
-        // Buffer is empty — refill from inner transport
+        // Buffer is empty — refill from inner transport (preserve configured read_cap)
         self.compact_read();
-        self.ensure_read_capacity(DEFAULT_READ_CAPACITY);
+        let target_cap = self.initial_read_cap;
+        self.ensure_read_capacity(target_cap);
 
         let n = self.inner.read(&mut self.read_buf[self.read_len..]).await?;
         if n == 0 {
@@ -128,22 +160,30 @@ impl<T: AsyncTransport> AsyncTransport for BufferedTransport<T> {
         buf[..to_copy].copy_from_slice(&available[..to_copy]);
         self.read_pos += to_copy;
 
+        if self.read_pos > self.read_buf.len() / 2 {
+            self.compact_read();
+        }
+
         Ok(to_copy)
     }
 
     async fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
-        // Buffer the write data
-        self.write_buf.extend_from_slice(buf);
-
-        // Auto-flush if the write buffer exceeds the threshold.
-        if self.write_buf.len() >= WRITE_BUFFER_FLUSH_THRESHOLD {
-            self.flush_write().await?;
-        }
-
+        self.write_all(buf).await?;
         Ok(buf.len())
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        // Large write bypass: flush any buffered prefix, then write `buf` directly
+        // to `inner` without copying it into `write_buf` and growing capacity.
+        if buf.len() >= WRITE_BUFFER_FLUSH_THRESHOLD {
+            self.flush_write().await?;
+            return self.inner.write_all(buf).await;
+        }
+
         self.write_buf.extend_from_slice(buf);
 
         if self.write_buf.len() >= WRITE_BUFFER_FLUSH_THRESHOLD {
@@ -169,7 +209,9 @@ impl<T: AsyncTransport> AsyncTransport for BufferedTransport<T> {
 
             // Read buffer exhausted — refill from inner transport
             self.compact_read();
-            self.ensure_read_capacity(buf.len() - filled);
+            let remaining = buf.len() - filled;
+            let cap = remaining.min(MAX_IDLE_CAPACITY).max(self.initial_read_cap);
+            self.ensure_read_capacity(cap);
 
             let n = self.inner.read(&mut self.read_buf[self.read_len..]).await?;
             if n == 0 {
@@ -254,11 +296,12 @@ mod tests {
         let large = vec![0u8; super::WRITE_BUFFER_FLUSH_THRESHOLD + 100];
         buf.write_all(&large).await.unwrap();
 
-        // Should have auto-flushed
+        // Should have auto-flushed directly without growing write_buf
         assert_eq!(
             buf.inner().written().len(),
             super::WRITE_BUFFER_FLUSH_THRESHOLD + 100
         );
+        assert!(buf.write_buf.capacity() <= super::DEFAULT_WRITE_CAPACITY);
     }
 
     #[tokio::test]
@@ -293,23 +336,34 @@ mod tests {
         buf.read(&mut out).await.unwrap();
         assert_eq!(&out, &[1, 2, 3, 4]);
 
-        // read_pos is now 4, read_buf len is 16
-        // The buffer should not have compacted yet (4 <= 8)
+        // read_pos is now 4, read_buf len is 16 — should not have compacted yet (4 <= 8)
         assert_eq!(buf.read_pos, 4);
 
-        // Read more to trigger compaction
+        // Read more — read_pos becomes 8 (not > 8, so still not compacted)
         buf.read(&mut out).await.unwrap();
         assert_eq!(&out, &[5, 6, 7, 8]);
+        assert_eq!(buf.read_pos, 8);
 
-        // read_pos is now 8, which is exactly half — compaction may or may not trigger
-        // depending on the > vs >= check. Our code uses > so it won't compact at exactly half.
-
-        // Read one more byte to trigger compaction
+        // Read one more byte — read_pos becomes 9 > 8, triggering compaction
         let mut single = [0u8; 1];
         buf.read(&mut single).await.unwrap();
         assert_eq!(single[0], 9);
-        // read_pos is 9 > 8, so compaction should have happened
-        assert_eq!(buf.read_pos, 9);
+        assert_eq!(buf.read_pos, 0);
+        assert_eq!(buf.read_len, 1);
+
+        // Final byte is still intact after compaction
+        buf.read(&mut single).await.unwrap();
+        assert_eq!(single[0], 10);
+    }
+
+    #[tokio::test]
+    async fn test_buffered_read_empty_slice_does_not_read_inner() {
+        let inner = MockTransport::new(vec![1, 2, 3]);
+        let mut buf = BufferedTransport::new(inner);
+
+        let mut empty = [];
+        assert_eq!(buf.read(&mut empty).await.unwrap(), 0);
+        assert!(!buf.inner().is_read_exhausted());
     }
 
     #[tokio::test]

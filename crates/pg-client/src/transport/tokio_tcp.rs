@@ -26,20 +26,21 @@ impl TokioTcpTransport {
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_TRANSPORT, host = %host, port = port, "Connecting to PostgreSQL via TCP (tokio)");
 
-        let addr = format!("{}:{}", host, port);
-        let stream = match tokio::net::TcpStream::connect(&addr).await {
+        // Pass `(host, port)` rather than `format!("{host}:{port}")` so bare IPv6
+        // literals like `::1` work without needing brackets.
+        let stream = match tokio::net::TcpStream::connect((host, port)).await {
             Ok(s) => s,
             Err(e) => {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(target: TARGET_TRANSPORT, host = %host, port = port, error = %e, "TCP connection failed");
-                return Err(TransportError::Io(e.to_string()));
+                return Err(map_connect_io_error(host, e));
             }
         };
         // Disable Nagle's algorithm — the PostgreSQL wire protocol sends
         // many small messages and expects them to be delivered promptly.
         stream
             .set_nodelay(true)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+            .map_err(TransportError::from_io_error)?;
 
         #[cfg(feature = "tracing")]
         tracing::info!(target: TARGET_TRANSPORT, host = %host, port = port, "TCP connection established (tokio)");
@@ -72,6 +73,23 @@ impl TokioTcpTransport {
     }
 }
 
+fn map_connect_io_error(host: &str, err: std::io::Error) -> TransportError {
+    if err.kind() == std::io::ErrorKind::Other || err.raw_os_error().is_none() {
+        let msg = err.to_string().to_lowercase();
+        if msg.contains("failed to lookup")
+            || msg.contains("dns")
+            || msg.contains("name or service not known")
+            || msg.contains("nodename nor servname")
+            || msg.contains("no such host")
+        {
+            return TransportError::DnsResolutionFailed {
+                host: host.to_string(),
+            };
+        }
+    }
+    TransportError::from_io_error(err)
+}
+
 /// Connect with an optional timeout.
 ///
 /// On timeout, the in-progress TCP connection is dropped.
@@ -85,16 +103,6 @@ pub async fn connect_with_timeout(
 
 impl Drop for TokioTcpTransport {
     fn drop(&mut self) {
-        // When tokio::net::TcpStream is dropped, the underlying file descriptor
-        // is closed, which sends a TCP FIN to the server. This is sufficient
-        // for proper cleanup — no explicit shutdown() call is needed.
-        //
-        // Note: we do NOT send a PostgreSQL Terminate message here because
-        // Drop cannot perform async I/O. For a clean protocol-level shutdown,
-        // users must call `conn.close().await` before dropping.
-        //
-        // This prevents connection accumulation in long-running test suites
-        // where connections are dropped without calling close().await.
         #[cfg(feature = "tracing")]
         tracing::debug!(
             target: TARGET_TRANSPORT,
@@ -109,7 +117,7 @@ impl AsyncTransport for TokioTcpTransport {
         self.stream
             .read(buf)
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
@@ -117,7 +125,7 @@ impl AsyncTransport for TokioTcpTransport {
         self.stream
             .write(buf)
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
@@ -125,17 +133,14 @@ impl AsyncTransport for TokioTcpTransport {
         self.stream
             .write_all(buf)
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
         tokio::io::AsyncReadExt::read_exact(&mut self.stream, buf)
             .await
             .map(|_| ())
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::UnexpectedEof => TransportError::UnexpectedEof,
-                _ => TransportError::Io(e.to_string()),
-            })
+            .map_err(TransportError::from_io_error)
     }
 
     async fn flush(&mut self) -> Result<(), TransportError> {
@@ -143,7 +148,7 @@ impl AsyncTransport for TokioTcpTransport {
         self.stream
             .flush()
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 
     async fn shutdown(&mut self) -> Result<(), TransportError> {
@@ -151,6 +156,6 @@ impl AsyncTransport for TokioTcpTransport {
         self.stream
             .shutdown()
             .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+            .map_err(TransportError::from_io_error)
     }
 }

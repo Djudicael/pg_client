@@ -27,6 +27,7 @@ pub use oid::*;
 
 /// Errors that can occur during type conversion or encoding/decoding.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("unsupported type: {0}")]
     UnsupportedType(String),
@@ -64,4 +65,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Look up a `Type` by its OID.
 pub fn type_from_oid(oid: Oid) -> Option<Type> {
     Type::from_oid(oid)
+}
+
+/// Returns true if `ty` represents an untyped / unknown OID (OID 0 fallback or
+/// PostgreSQL `unknown` OID 705), where strict OID matching should be skipped.
+#[inline]
+pub(crate) fn is_untyped(ty: &Type) -> bool {
+    ty.oid() == 0 || *ty == Type::UNKNOWN
 }

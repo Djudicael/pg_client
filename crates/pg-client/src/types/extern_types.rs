@@ -8,7 +8,8 @@ mod uuid_impl {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.hyphenated().to_string();
+                    let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                    let s = self.hyphenated().encode_lower(&mut buf);
                     out.extend_from_slice(s.as_bytes());
                     Ok(IsNull::No)
                 }
@@ -21,6 +22,10 @@ mod uuid_impl {
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::UUID
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -46,6 +51,10 @@ mod uuid_impl {
                 }
             }
         }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::UUID
+        }
     }
 }
 
@@ -57,24 +66,20 @@ pub mod serde_json_impl {
 
     impl ToSql for Value {
         fn to_sql(&self, ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
-            let json_str = serde_json::to_string(&self)
-                .map_err(|e| Error::Conversion(format!("JSON serialize: {e}")))?;
-            match format {
-                Format::Text => {
-                    out.extend_from_slice(json_str.as_bytes());
-                }
-                Format::Binary => {
-                    if *ty == Type::JSONB {
-                        out.push(0x01);
-                    }
-                    out.extend_from_slice(json_str.as_bytes());
-                }
+            if format == Format::Binary && *ty == Type::JSONB {
+                out.push(0x01);
             }
+            serde_json::to_writer(out, self)
+                .map_err(|e| Error::Conversion(format!("JSON serialize: {e}")))?;
             Ok(IsNull::No)
         }
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::JSONB || *ty == Type::JSON
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -108,13 +113,56 @@ pub mod serde_json_impl {
                 }
             }
         }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::JSONB || *ty == Type::JSON
+        }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct JsonB<T>(pub T);
 
     impl ToSql for JsonB<&Value> {
         fn to_sql(&self, ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
-            self.0.to_sql(ty, out, format)
+            let effective_ty = if *ty == Type::JSON {
+                &Type::JSON
+            } else {
+                &Type::JSONB
+            };
+            self.0.to_sql(effective_ty, out, format)
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::JSONB || *ty == Type::JSON
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
+        }
+    }
+
+    impl ToSql for JsonB<Value> {
+        fn to_sql(&self, ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
+            JsonB(&self.0).to_sql(ty, out, format)
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::JSONB || *ty == Type::JSON
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
+        }
+    }
+
+    impl FromSql for JsonB<Value> {
+        fn from_sql(ty: &Type, raw: Option<&[u8]>, format: Format) -> Result<Self> {
+            let effective_ty = if *ty == Type::JSON {
+                &Type::JSON
+            } else {
+                &Type::JSONB
+            };
+            Value::from_sql(effective_ty, raw, format).map(JsonB)
         }
 
         fn accepts(ty: &Type) -> bool {
@@ -125,6 +173,8 @@ pub mod serde_json_impl {
 
 #[cfg(feature = "jiff")]
 mod jiff_impl {
+    use std::io::Write;
+
     use jiff::{
         civil::{Date, DateTime, Time},
         tz::Offset,
@@ -135,6 +185,9 @@ mod jiff_impl {
 
     /// Microseconds between the Unix epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
     const PG_EPOCH_USECS: i64 = 946_684_800 * 1_000_000;
+
+    /// Number of microseconds in a 24-hour day.
+    const USECS_PER_DAY: i64 = 86_400_000_000;
 
     const fn pg_epoch_date() -> Date {
         Date::constant(2000, 1, 1)
@@ -158,8 +211,7 @@ mod jiff_impl {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.to_string();
-                    out.extend_from_slice(s.as_bytes());
+                    let _ = write!(out, "{}", self);
                     Ok(IsNull::No)
                 }
                 Format::Binary => {
@@ -172,6 +224,10 @@ mod jiff_impl {
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::TIMESTAMPTZ || *ty == Type::TIMESTAMP
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -204,14 +260,17 @@ mod jiff_impl {
                 }
             }
         }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::TIMESTAMPTZ || *ty == Type::TIMESTAMP
+        }
     }
 
     impl ToSql for DateTime {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.to_string();
-                    out.extend_from_slice(s.as_bytes());
+                    let _ = write!(out, "{}", self);
                     Ok(IsNull::No)
                 }
                 Format::Binary => {
@@ -227,6 +286,10 @@ mod jiff_impl {
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::TIMESTAMP
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -256,14 +319,17 @@ mod jiff_impl {
                 }
             }
         }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::TIMESTAMP
+        }
     }
 
     impl ToSql for Date {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.to_string();
-                    out.extend_from_slice(s.as_bytes());
+                    let _ = write!(out, "{}", self);
                     Ok(IsNull::No)
                 }
                 Format::Binary => {
@@ -279,6 +345,10 @@ mod jiff_impl {
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::DATE
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -308,14 +378,17 @@ mod jiff_impl {
                 }
             }
         }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::DATE
+        }
     }
 
     impl ToSql for Time {
         fn to_sql(&self, _ty: &Type, out: &mut Vec<u8>, format: Format) -> Result<IsNull> {
             match format {
                 Format::Text => {
-                    let s = self.to_string();
-                    out.extend_from_slice(s.as_bytes());
+                    let _ = write!(out, "{}", self);
                     Ok(IsNull::No)
                 }
                 Format::Binary => {
@@ -331,6 +404,10 @@ mod jiff_impl {
 
         fn accepts(ty: &Type) -> bool {
             *ty == Type::TIME
+        }
+
+        fn accepts_type(&self, ty: &Type) -> bool {
+            <Self as ToSql>::accepts(ty)
         }
     }
 
@@ -354,6 +431,11 @@ mod jiff_impl {
                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
                         bytes[7],
                     ]);
+                    if !(0..USECS_PER_DAY).contains(&usec) {
+                        return Err(Error::Conversion(format!(
+                            "time microseconds out of range [0, {USECS_PER_DAY}): {usec}"
+                        )));
+                    }
                     let span = Span::new()
                         .try_microseconds(usec)
                         .map_err(|e| Error::Conversion(format!("time out of range: {e}")))?;
@@ -362,6 +444,10 @@ mod jiff_impl {
                         .map_err(|e| Error::Conversion(format!("time out of range: {e}")))
                 }
             }
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::TIME
         }
     }
 }

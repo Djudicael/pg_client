@@ -4,6 +4,7 @@
 //! automatic reconnection behavior and proactive stale connection detection.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Callback invoked before a reconnection attempt.
@@ -11,31 +12,20 @@ use std::time::Duration;
 /// Can be used for logging, metrics, or custom logic.
 /// The callback receives the attempt number and the error that triggered
 /// the reconnection.
-pub type ReconnectCallback = Box<dyn Fn(u32, &crate::error::PgError) + Send + Sync>;
+pub type ReconnectCallback = Arc<dyn Fn(u32, &crate::error::PgError) + Send + Sync>;
 
 /// Reconnection policy configuration.
 ///
 /// By default, automatic reconnection is **disabled**. Users must explicitly
 /// enable it via `Config::enable_reconnect()` or connection string `reconnect=true`.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let config = Config::new()
-///     .host("localhost")
-///     .enable_reconnect()
-///     .max_reconnect_attempts(5);
-/// ```
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ReconnectConfig {
     /// Whether automatic reconnection is enabled.
-    /// When enabled, the connection will attempt to reconnect when a broken
-    /// connection is detected.
     /// Default: false (opt-in).
     pub enabled: bool,
 
     /// Maximum number of reconnection attempts before giving up.
-    /// Each attempt may involve DNS resolution, TCP connect, TLS, and auth.
     /// Default: 3.
     pub max_attempts: u32,
 
@@ -47,41 +37,16 @@ pub struct ReconnectConfig {
     pub max_delay: Duration,
 
     /// Whether to rebuild session state after reconnection.
-    /// When enabled, the connection will re-prepare statements, re-LISTEN
-    /// channels, and re-SET custom GUC parameters after reconnecting.
     /// Default: true.
     pub rebuild_session: bool,
 
     /// Whether reconnection is allowed mid-transaction.
-    /// When false (default), reconnection is only attempted if the connection
-    /// is not inside a transaction. Mid-transaction reconnection is dangerous
-    /// because the transaction state is lost and the operation may have
-    /// partially completed.
     /// Default: false.
     pub allow_mid_transaction: bool,
 
     /// Callback invoked before a reconnection attempt.
-    /// Can be used for logging, metrics, or custom logic.
-    /// The callback receives the attempt number and the error that triggered
-    /// the reconnection.
-    ///
-    /// Note: This field is not cloned. When a `ReconnectConfig` is cloned,
-    /// the callback is set to `None` in the clone.
+    /// Preserved across clones via `Arc`.
     pub on_before_reconnect: Option<ReconnectCallback>,
-}
-
-impl Clone for ReconnectConfig {
-    fn clone(&self) -> Self {
-        ReconnectConfig {
-            enabled: self.enabled,
-            max_attempts: self.max_attempts,
-            initial_delay: self.initial_delay,
-            max_delay: self.max_delay,
-            rebuild_session: self.rebuild_session,
-            allow_mid_transaction: self.allow_mid_transaction,
-            on_before_reconnect: None, // callbacks are not clonable
-        }
-    }
 }
 
 impl fmt::Debug for ReconnectConfig {
@@ -154,21 +119,49 @@ impl ReconnectConfig {
         self
     }
 
-    /// Calculate the backoff delay for the given attempt number (1-based).
+    /// Register a callback invoked before each reconnection attempt.
+    pub fn on_before_reconnect<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(u32, &crate::error::PgError) + Send + Sync + 'static,
+    {
+        self.on_before_reconnect = Some(Arc::new(callback));
+        self
+    }
+
+    /// Calculate the base exponential backoff delay for the given attempt number (1-based).
     ///
-    /// Uses exponential backoff: initial_delay * 2^(attempt-1), capped at max_delay.
+    /// Uses `initial_delay * 2^(attempt-1)` with saturating arithmetic, capped at `max_delay`.
     pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
         let multiplier = 2u32.saturating_pow(attempt.saturating_sub(1));
-        let delay = self.initial_delay * multiplier;
-        delay.min(self.max_delay)
+        self.initial_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay)
+    }
+
+    /// Calculate the backoff delay with ±25% random jitter to prevent reconnect stampedes.
+    pub fn delay_for_attempt_jittered(&self, attempt: u32) -> Duration {
+        apply_jitter(self.delay_for_attempt(attempt), self.max_delay)
     }
 }
 
+/// Apply ±25% random jitter to `base`, clamped to `max_delay`.
+pub(crate) fn apply_jitter(base: Duration, max_delay: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let mut bytes = [0u8; 4];
+    if getrandom::fill(&mut bytes).is_err() {
+        return base.min(max_delay);
+    }
+    let rand_u32 = u32::from_le_bytes(bytes);
+    // Map rand_u32 uniformly into [0.75, 1.25] using integer arithmetic (750..=1250 / 1000).
+    let factor_permille = 750u64 + (u64::from(rand_u32) % 501);
+    let nanos = base.as_nanos().saturating_mul(u128::from(factor_permille)) / 1000;
+    let clamped = nanos.min(u128::from(u64::MAX)) as u64;
+    Duration::from_nanos(clamped).min(max_delay)
+}
+
 /// Configuration for proactive stale connection detection.
-///
-/// A connection is considered "stale" if it hasn't been confirmed alive
-/// recently. Stale connections are pinged before use to verify they're
-/// still alive.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct StaleConfig {
@@ -178,7 +171,6 @@ pub struct StaleConfig {
     pub stale_threshold: Duration,
 
     /// Whether to automatically ping stale connections before use.
-    /// If false, stale connections are used without checking (may fail).
     /// Default: true.
     pub ping_on_stale: bool,
 }
@@ -213,6 +205,7 @@ impl StaleConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn test_reconnect_config_default() {
@@ -230,6 +223,19 @@ mod tests {
     fn test_reconnect_config_enabled() {
         let config = ReconnectConfig::enabled();
         assert!(config.enabled);
+    }
+
+    #[test]
+    fn test_reconnect_config_clone_preserves_callback() {
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let config = ReconnectConfig::enabled().on_before_reconnect(move |attempt, _| {
+            hits_clone.fetch_add(attempt, Ordering::SeqCst);
+        });
+        let cloned = config.clone();
+        assert!(cloned.on_before_reconnect.is_some());
+        (cloned.on_before_reconnect.as_ref().unwrap())(2, &crate::error::PgError::ConnectionClosed);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -253,20 +259,13 @@ mod tests {
     fn test_reconnect_delay_for_attempt() {
         let config = ReconnectConfig::default();
 
-        // attempt 1: 100ms * 2^0 = 100ms
         assert_eq!(config.delay_for_attempt(1), Duration::from_millis(100));
-
-        // attempt 2: 100ms * 2^1 = 200ms
         assert_eq!(config.delay_for_attempt(2), Duration::from_millis(200));
-
-        // attempt 3: 100ms * 2^2 = 400ms
         assert_eq!(config.delay_for_attempt(3), Duration::from_millis(400));
-
-        // attempt 7: 100ms * 2^6 = 6400ms
         assert_eq!(config.delay_for_attempt(7), Duration::from_millis(6400));
-
-        // attempt 8: 100ms * 2^7 = 12800ms, capped at 10s
         assert_eq!(config.delay_for_attempt(8), Duration::from_secs(10));
+        // High attempt numbers must not overflow.
+        assert_eq!(config.delay_for_attempt(100), Duration::from_secs(10));
     }
 
     #[test]

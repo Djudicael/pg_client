@@ -6,26 +6,23 @@
 //! to coexist and the pool to be used while guards are alive.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::{bounded, Receiver, Sender};
 
-use super::sync::Mutex;
-
-use crate::TransactionStatus;
-use crate::{Connection, PgError};
-
 use super::config::PoolConfig;
-use super::guard::AcquiredConnection;
-use super::guard::PoolGuard;
+use super::guard::{AcquiredConnection, PoolGuard};
 use super::status::PoolStatus;
+use super::sync::Mutex;
 use crate::error::PoolErrorVariant;
+use crate::{Connection, PgError, TransactionStatus};
+
+#[cfg(feature = "tracing")]
+use super::TARGET_POOL;
 
 /// Platform-aware async sleep.
-///
-/// Uses the target's native monotonic clock on WASI and Tokio on native.
 #[cfg(target_os = "wasi")]
-#[allow(dead_code)]
 async fn sleep(duration: Duration) {
     wasip3::clocks::monotonic_clock::wait_for(crate::transport::duration_to_wasi(duration)).await;
 }
@@ -38,13 +35,9 @@ async fn sleep(duration: Duration) {
 
     #[cfg(not(feature = "tokio-transport"))]
     {
-        // Fallback: use std::thread::sleep
         std::thread::sleep(duration);
     }
 }
-
-#[cfg(feature = "tracing")]
-use super::TARGET_POOL;
 
 /// Metadata tracked for each pooled connection.
 pub(crate) struct PooledConnection {
@@ -55,14 +48,16 @@ pub(crate) struct PooledConnection {
     pub(crate) last_used_at: Instant,
     /// How many times this connection has been acquired.
     pub(crate) acquire_count: u64,
+    /// Set when returned via synchronous `Drop` so the next `acquire()` runs
+    /// `reset_connection()` before handing it out.
+    pub(crate) needs_reset: bool,
 }
 
 /// Inner pool state, wrapped in Mutex for interior mutability.
 pub(crate) struct PoolInner {
-    pub(crate) config: PoolConfig,
     /// Idle connections ready to be acquired.
     pub(crate) idle: VecDeque<PooledConnection>,
-    /// Number of currently active (checked out) connections.
+    /// Number of currently active (checked out, resetting, or health-checking) connections.
     pub(crate) active_count: usize,
     /// Number of connections currently being created asynchronously.
     pub(crate) pending_count: usize,
@@ -70,12 +65,96 @@ pub(crate) struct PoolInner {
     pub(crate) total_created: u64,
     /// Whether the pool is closed (no new acquisitions allowed).
     pub(crate) closed: bool,
+    /// FIFO queue of waiters awaiting capacity or pool close.
+    pub(crate) waiters: VecDeque<Sender<()>>,
 }
 
 impl PoolInner {
     /// Total number of connections managed by this pool (idle + active + pending).
     fn total(&self) -> usize {
         self.idle.len() + self.active_count + self.pending_count
+    }
+
+    /// Pop the next live waiter from the queue, skipping cancelled receivers.
+    pub(crate) fn pop_waiter(&mut self) -> Option<Sender<()>> {
+        while let Some(tx) = self.waiters.pop_front() {
+            if !tx.is_closed() {
+                return Some(tx);
+            }
+        }
+        None
+    }
+
+    /// Drain all waiters (used on pool close/drop).
+    pub(crate) fn drain_waiters(&mut self) -> Vec<Sender<()>> {
+        self.waiters.drain(..).collect()
+    }
+}
+
+/// RAII guard for a `pending_count` reservation. Ensures `pending_count` is
+/// always decremented and a waiter is woken even if the creating future is
+/// cancelled or dropped mid-flight.
+struct PendingGuard<'a> {
+    pool: &'a Pool,
+    armed: bool,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn new(pool: &'a Pool) -> Self {
+        Self { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<'a> Drop for PendingGuard<'a> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let waiter = {
+            let mut inner = self.pool.inner.lock();
+            inner.pending_count = inner.pending_count.saturating_sub(1);
+            inner.pop_waiter()
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
+/// RAII guard for an `active_count` slot held while health-checking or
+/// resetting a connection outside the mutex.
+struct ActiveSlotGuard<'a> {
+    pool: &'a Pool,
+    armed: bool,
+}
+
+impl<'a> ActiveSlotGuard<'a> {
+    fn new(pool: &'a Pool) -> Self {
+        Self { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<'a> Drop for ActiveSlotGuard<'a> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let waiter = {
+            let mut inner = self.pool.inner.lock();
+            inner.active_count = inner.active_count.saturating_sub(1);
+            inner.pop_waiter()
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(());
+        }
     }
 }
 
@@ -84,59 +163,25 @@ impl PoolInner {
 /// The pool uses interior mutability (`Mutex` on native, `RefCell` on WASI)
 /// so that `acquire()` takes `&self` (not `&mut self`). This allows multiple
 /// guards to coexist and the pool to be used while guards are alive.
-///
-/// # Platform Mutex
-///
-/// On native targets, `std::sync::Mutex` provides thread-safe interior
-/// mutability. On WASI (single-threaded), a `RefCell`-backed `Mutex` is
-/// used instead since `std::sync::Mutex` may not compile.
-///
-/// # Send + Sync
-///
-/// On native targets, the wrapper explicitly implements `Send`/`Sync` with
-/// the same `T: Send` bound as `std::sync::Mutex`. The WASI `RefCell` wrapper
-/// remains single-threaded.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let pool = Pool::new(pool_config).await?;
-///
-/// // Acquire a connection (takes &self, not &mut self)
-/// let mut guard = pool.acquire().await?;
-/// let result = guard.query("SELECT 1").await?;
-///
-/// // Return the connection to the pool
-/// guard.release().await;
-///
-/// // Can acquire again — pool is not borrowed
-/// let mut guard2 = pool.acquire().await?;
-/// ```
 #[non_exhaustive]
 pub struct Pool {
+    pub(crate) config: Arc<PoolConfig>,
     pub(crate) inner: Mutex<PoolInner>,
-    wake_tx: Sender<()>,
-    #[allow(dead_code)]
-    wake_rx: Receiver<()>,
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // When the pool is dropped, drain and drop all idle connections.
-        // Each Connection::drop will trigger the transport's Drop impl,
-        // which shuts down the underlying TCP socket synchronously.
-        //
-        // We cannot call conn.close().await here (Drop is sync), but
-        // the transport Drop impls ensure the TCP FIN is sent promptly,
-        // preventing connection leaks in long-running test suites.
-        //
-        // Active connections (checked out via PoolGuard) are not affected
-        // — they are borrowed from the pool and cannot outlive it.
-        let mut inner = self.inner.lock();
-        inner.closed = true;
-        let idle = std::mem::take(&mut inner.idle);
+        let (idle, waiters) = {
+            let mut inner = self.inner.lock();
+            inner.closed = true;
+            let idle = std::mem::take(&mut inner.idle);
+            let waiters = inner.drain_waiters();
+            (idle, waiters)
+        };
+        for tx in waiters {
+            let _ = tx.try_send(());
+        }
         drop(idle);
-        // Each PooledConnection::drop → Connection::drop → Transport::drop → socket shutdown
     }
 }
 
@@ -147,19 +192,20 @@ impl Pool {
     #[must_use = "pool creation errors should be checked"]
     pub async fn new(config: PoolConfig) -> Result<Self, PgError> {
         config.validate()?;
+        let config = Arc::new(config);
 
         let mut inner = PoolInner {
-            config,
             idle: VecDeque::new(),
             active_count: 0,
             pending_count: 0,
             total_created: 0,
             closed: false,
+            waiters: VecDeque::new(),
         };
 
         // Pre-warm: create min_idle connections
-        for _ in 0..inner.config.min_idle {
-            match Self::create_connection(&inner.config).await {
+        for _ in 0..config.min_idle {
+            match Self::create_connection(&config).await {
                 Ok(conn) => {
                     let now = Instant::now();
                     inner.idle.push_back(PooledConnection {
@@ -167,6 +213,7 @@ impl Pool {
                         created_at: now,
                         last_used_at: now,
                         acquire_count: 0,
+                        needs_reset: false,
                     });
                     inner.total_created += 1;
                 }
@@ -177,9 +224,7 @@ impl Pool {
                         error = %e,
                         "Failed to pre-warm pool connection (min_idle may not be met)"
                     );
-                    // Don't fail pool creation if pre-warming fails.
-                    // The pool will create connections on demand.
-                    let _ = e; // suppress unused warning when tracing is off
+                    let _ = e;
                 }
             }
         }
@@ -187,194 +232,159 @@ impl Pool {
         #[cfg(feature = "tracing")]
         tracing::info!(
             target: TARGET_POOL,
-            min_idle = inner.config.min_idle,
-            max_size = inner.config.max_size,
+            min_idle = config.min_idle,
+            max_size = config.max_size,
             "Connection pool created"
         );
 
-        let (wake_tx, wake_rx) = bounded(1);
-
         Ok(Pool {
+            config,
             inner: Mutex::new(inner),
-            wake_tx,
-            wake_rx,
         })
     }
 
-    pub(crate) fn notify_waiters(&self) {
-        let _ = self.wake_tx.try_send(());
+    #[cfg(test)]
+    pub(crate) fn from_mock_connections(config: PoolConfig, conns: Vec<Connection>) -> Self {
+        let now = Instant::now();
+        let total_created = conns.len() as u64;
+        let idle = conns
+            .into_iter()
+            .map(|connection| PooledConnection {
+                connection,
+                created_at: now,
+                last_used_at: now,
+                acquire_count: 0,
+                needs_reset: false,
+            })
+            .collect();
+        Pool {
+            config: Arc::new(config),
+            inner: Mutex::new(PoolInner {
+                idle,
+                active_count: 0,
+                pending_count: 0,
+                total_created,
+                closed: false,
+                waiters: VecDeque::new(),
+            }),
+        }
     }
 
-    async fn wait_for_pool_event(&self, timeout: Duration) {
-        #[cfg(all(not(target_arch = "wasm32"), feature = "tokio-transport"))]
+    async fn wait_on_receiver(rx: Receiver<()>, timeout: Duration) {
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "tokio-transport", test)))]
         {
-            let wake_rx = self.wake_rx.clone();
-            let _ = tokio::time::timeout(timeout, wake_rx.recv()).await;
+            let _ = tokio::time::timeout(timeout, rx.recv()).await;
         }
 
-        #[cfg(not(all(not(target_arch = "wasm32"), feature = "tokio-transport")))]
+        #[cfg(target_os = "wasi")]
         {
-            let retry_interval = Duration::from_millis(50);
-            sleep(timeout.min(retry_interval)).await;
+            use futures_concurrency::future::Race;
+            let recv_fut = async {
+                let _ = rx.recv().await;
+            };
+            let sleep_fut = sleep(timeout);
+            (recv_fut, sleep_fut).race().await;
+        }
+
+        #[cfg(not(any(
+            target_os = "wasi",
+            all(not(target_arch = "wasm32"), any(feature = "tokio-transport", test))
+        )))]
+        {
+            // No async timer runtime available on this target/feature combination;
+            // await the async channel so pool release/close still wakes us promptly
+            // without blocking the executor thread.
+            let _ = timeout;
+            let _ = rx.recv().await;
         }
     }
 
     /// Create a new connection using the pool's configuration.
     async fn create_connection(config: &PoolConfig) -> Result<Connection, PgError> {
-        // If reconnection is enabled in the connection config, use retry policy
-        if config.connection.get_reconnect().enabled {
+        let mut conn = if config.connection.get_reconnect().enabled {
             let retry_policy = crate::reconnect::RetryPolicy::exponential_backoff(
                 config.connection.get_reconnect().max_attempts,
                 config.connection.get_reconnect().initial_delay,
                 config.connection.get_reconnect().max_delay,
             );
-            let mut conn =
-                crate::Connection::connect_with_retry(&config.connection, &retry_policy).await?;
-
-            // Run after_connect hook
-            if let Some(ref sql) = config.after_connect {
-                conn.execute(sql).await?;
-                conn.set_reconnect_init_sql(sql.clone());
-            }
-
-            Ok(conn)
+            Connection::connect_with_retry(&config.connection, &retry_policy).await?
         } else {
-            let mut conn = Connection::connect(&config.connection).await?;
+            Connection::connect(&config.connection).await?
+        };
 
-            // Run after_connect hook
-            if let Some(ref sql) = config.after_connect {
-                conn.execute(sql).await?;
-                conn.set_reconnect_init_sql(sql.clone());
-            }
-
-            Ok(conn)
+        if let Some(ref sql) = config.after_connect {
+            conn.execute(sql).await?;
+            conn.set_reconnect_init_sql(sql.clone());
         }
+
+        Ok(conn)
+    }
+
+    /// Create a new connection with retry policy.
+    async fn create_connection_with_retry(
+        config: &PoolConfig,
+        retry_policy: &crate::reconnect::RetryPolicy,
+    ) -> Result<Connection, PgError> {
+        let mut conn = Connection::connect_with_retry(&config.connection, retry_policy).await?;
+
+        if let Some(ref sql) = config.after_connect {
+            conn.execute(sql).await?;
+            conn.set_reconnect_init_sql(sql.clone());
+        }
+
+        Ok(conn)
     }
 
     /// Acquire a connection from the pool.
-    ///
-    /// Takes `&self` (not `&mut self`), so the pool can be shared while
-    /// guards are alive. The returned `PoolGuard` holds a `&Pool` reference.
-    ///
-    /// # Acquisition Strategy
-    ///
-    /// 1. Try to get an idle connection from the pool
-    ///    - Discard connections that exceed `max_lifetime` or `idle_timeout`
-    ///    - Optionally ping the connection (`test_on_acquire`)
-    ///    - Discard broken connections
-    /// 2. If no idle connection is available, create a new one (if under `max_size`)
-    /// 3. If at `max_size` and no idle connections, wait for a pool
-    ///    notification until `acquire_timeout`
-    ///
-    /// # WASI Limitation
-    ///
-    /// The supported WASI command environment has no background-task spawn
-    /// API. Pool waiters can still be notified in cooperative async contexts
-    /// where the command drives multiple futures that share the pool.
     #[must_use = "pool acquisition errors should be checked"]
-    #[allow(clippy::await_holding_lock)]
     pub async fn acquire(&self) -> Result<PoolGuard<'_>, PgError> {
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_POOL, "Attempting to acquire connection from pool");
+        self.acquire_inner(false, false, self.config.acquire_timeout)
+            .await
+    }
 
-        // We loop because we may need to discard expired/unhealthy connections
-        // and try again. Each iteration drops the lock guard before any
-        // async operation (.await) and re-locks after.
+    /// Acquire a connection, always health-checking idle connections and
+    /// retrying connection creation on transient failures.
+    #[must_use = "pool acquisition errors should be checked"]
+    pub async fn acquire_resilient(&self) -> Result<PoolGuard<'_>, PgError> {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(target: TARGET_POOL, "Attempting resilient acquire from pool");
+        self.acquire_inner(true, true, self.config.acquire_timeout)
+            .await
+    }
+
+    async fn acquire_inner(
+        &self,
+        always_health_check: bool,
+        retry_create: bool,
+        timeout: Option<Duration>,
+    ) -> Result<PoolGuard<'_>, PgError> {
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+
         loop {
-            let (decision, config_snapshot) = {
+            let decision = {
                 let mut inner = self.inner.lock();
 
                 if inner.closed {
                     return Err(PgError::Pool(PoolErrorVariant::Closed));
                 }
 
-                // 1. Peek at the first idle connection to decide what to do
-                if let Some(pooled) = inner.idle.front() {
-                    if Self::is_expired(pooled, &inner.config) {
-                        (AcquireDecision::DiscardExpired, inner.config.clone())
-                    } else if inner.config.test_on_acquire {
-                        (AcquireDecision::NeedsHealthCheck, inner.config.clone())
+                // Pop atomically under the same lock to eliminate TOCTOU races.
+                if let Some(mut pooled) = inner.idle.pop_front() {
+                    if Self::is_expired(&pooled, &self.config) {
+                        AcquireAction::DiscardExpired(pooled)
+                    } else if always_health_check
+                        || self.config.test_on_acquire
+                        || pooled.needs_reset
+                    {
+                        // Count this connection as active while we reset/ping it
+                        // so total() never undercounts or exceeds max_size.
+                        inner.active_count += 1;
+                        AcquireAction::CheckAndPrepare(pooled)
                     } else {
-                        // Connection is good — claim it
-                        (AcquireDecision::Ready, inner.config.clone())
-                    }
-                } else {
-                    // No idle connections
-                    if inner.total() < inner.config.max_size {
-                        inner.pending_count += 1;
-                        (AcquireDecision::CreateNew, inner.config.clone())
-                    } else {
-                        (AcquireDecision::Exhausted, inner.config.clone())
-                    }
-                }
-            }; // borrow dropped here
-
-            match decision {
-                AcquireDecision::DiscardExpired => {
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(
-                            target: TARGET_POOL,
-                            age_secs = pooled.created_at.elapsed().as_secs(),
-                            idle_secs = pooled.last_used_at.elapsed().as_secs(),
-                            "Discarding expired connection from pool"
-                        );
-                        let _ = pooled.connection.close().await;
-                    }
-                    continue;
-                }
-                AcquireDecision::NeedsHealthCheck => {
-                    // Pop the connection, drop borrow, then ping
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        match pooled.connection.ping().await {
-                            Ok(()) => {
-                                // Connection is healthy — claim it
-                                let mut inner = self.inner.lock();
-                                pooled.acquire_count += 1;
-                                inner.active_count += 1;
-
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!(
-                                    target: TARGET_POOL,
-                                    active = inner.active_count,
-                                    idle = inner.idle.len(),
-                                    "Acquired existing connection from pool"
-                                );
-
-                                return Ok(PoolGuard::new(self, pooled));
-                            }
-                            Err(e) => {
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!(
-                                    target: TARGET_POOL,
-                                    error = %e,
-                                    "Discarding connection: health check failed"
-                                );
-                                let _ = &e; // suppress unused warning when tracing is disabled
-                                let _ = pooled.connection.close().await;
-                                continue; // retry
-                            }
-                        }
-                    } else {
-                        // Race: connection was taken between our check and pop
-                        continue;
-                    }
-                }
-                AcquireDecision::Ready => {
-                    // Claim the front idle connection
-                    let mut inner = self.inner.lock();
-                    if let Some(mut pooled) = inner.idle.pop_front() {
                         pooled.acquire_count += 1;
                         inner.active_count += 1;
-
                         #[cfg(feature = "tracing")]
                         tracing::debug!(
                             target: TARGET_POOL,
@@ -382,315 +392,157 @@ impl Pool {
                             idle = inner.idle.len(),
                             "Acquired existing connection from pool"
                         );
-
-                        return Ok(PoolGuard::new(self, pooled));
-                    } else {
-                        // Race: connection was taken
-                        drop(inner);
-                        continue;
+                        AcquireAction::Ready(pooled)
                     }
-                }
-                AcquireDecision::CreateNew => {
-                    // Borrow is already dropped — safe to do async work
-                    match Self::create_connection(&config_snapshot).await {
-                        Ok(conn) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
-                            if inner.closed {
-                                drop(inner);
-                                let mut conn = conn;
-                                let _ = conn.close().await;
-                                return Err(PgError::Pool(PoolErrorVariant::Closed));
-                            }
-                            inner.active_count += 1;
-                            inner.total_created += 1;
-
-                            #[cfg(feature = "tracing")]
-                            tracing::debug!(
-                                target: TARGET_POOL,
-                                active = inner.active_count,
-                                idle = inner.idle.len(),
-                                total_created = inner.total_created,
-                                "Created new connection for pool"
-                            );
-
-                            return Ok(PoolGuard::new_fresh(self, conn));
-                        }
-                        Err(e) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
-                            return Err(PgError::Pool(PoolErrorVariant::CreateFailed(
-                                e.to_string(),
-                            )));
-                        }
-                    }
-                }
-                AcquireDecision::Exhausted => {
-                    // Pool exhausted — try with timeout if configured
-                    if let Some(timeout) = config_snapshot.acquire_timeout {
-                        return self.acquire_with_timeout(timeout).await;
-                    } else {
+                } else if inner.total() < self.config.max_size {
+                    inner.pending_count += 1;
+                    AcquireAction::CreateNew
+                } else {
+                    // Pool exhausted: register waiter under the lock before
+                    // dropping it so we cannot miss a wakeup.
+                    if timeout.is_none() {
                         return Err(PgError::Pool(PoolErrorVariant::Exhausted));
                     }
-                }
-            }
-        }
-    }
-
-    /// Try to acquire a connection with a timeout.
-    ///
-    /// On native tokio builds this waits on a lightweight notification channel
-    /// so acquires can wake promptly when capacity becomes available instead of
-    /// polling every fixed interval. On other targets we fall back to a short
-    /// timed sleep to preserve portability.
-    #[allow(clippy::await_holding_lock)]
-    async fn acquire_with_timeout(&self, timeout: Duration) -> Result<PoolGuard<'_>, PgError> {
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            let (decision, config_snapshot) = {
-                let mut inner = self.inner.lock();
-
-                if inner.closed {
-                    return Err(PgError::Pool(PoolErrorVariant::Closed));
-                }
-
-                if let Some(pooled) = inner.idle.front() {
-                    if Self::is_expired(pooled, &inner.config) {
-                        (AcquireDecision::DiscardExpired, inner.config.clone())
-                    } else if inner.config.test_on_acquire {
-                        (AcquireDecision::NeedsHealthCheck, inner.config.clone())
-                    } else {
-                        (AcquireDecision::Ready, inner.config.clone())
-                    }
-                } else if inner.total() < inner.config.max_size {
-                    inner.pending_count += 1;
-                    (AcquireDecision::CreateNew, inner.config.clone())
-                } else {
-                    (AcquireDecision::Exhausted, inner.config.clone())
+                    let (tx, rx) = bounded(1);
+                    inner.waiters.push_back(tx);
+                    AcquireAction::Wait(rx)
                 }
             };
 
             match decision {
-                AcquireDecision::DiscardExpired => {
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        let _ = pooled.connection.close().await;
-                    }
+                AcquireAction::Ready(pooled) => {
+                    return Ok(PoolGuard::new(self, pooled));
+                }
+                AcquireAction::DiscardExpired(mut pooled) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::debug!(
+                        target: TARGET_POOL,
+                        age_secs = pooled.created_at.elapsed().as_secs(),
+                        idle_secs = pooled.last_used_at.elapsed().as_secs(),
+                        "Discarding expired connection from pool"
+                    );
+                    let _ = pooled.connection.close().await;
                     continue;
                 }
-                AcquireDecision::NeedsHealthCheck => {
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        match pooled.connection.ping().await {
-                            Ok(()) => {
-                                let mut inner = self.inner.lock();
-                                pooled.acquire_count += 1;
-                                inner.active_count += 1;
-                                return Ok(PoolGuard::new(self, pooled));
-                            }
-                            Err(_) => {
-                                let _ = pooled.connection.close().await;
-                            }
+                AcquireAction::CheckAndPrepare(mut pooled) => {
+                    // RAII guard ensures active_count is decremented (and a waiter
+                    // woken) if reset/ping fails or this future is cancelled.
+                    let mut slot_guard = ActiveSlotGuard::new(self);
+
+                    if pooled.needs_reset {
+                        if let Err(e) =
+                            Self::reset_connection(&mut pooled.connection, &self.config).await
+                        {
+                            #[cfg(feature = "tracing")]
+                            tracing::debug!(
+                                target: TARGET_POOL,
+                                error = %e,
+                                "Discarding connection: reset failed on acquire"
+                            );
+                            let _ = &e;
+                            let _ = pooled.connection.close().await;
+                            drop(slot_guard);
+                            continue;
+                        }
+                        pooled.needs_reset = false;
+                    }
+
+                    if always_health_check || self.config.test_on_acquire {
+                        if let Err(e) = pooled.connection.ping().await {
+                            #[cfg(feature = "tracing")]
+                            tracing::debug!(
+                                target: TARGET_POOL,
+                                error = %e,
+                                "Discarding connection: health check failed"
+                            );
+                            let _ = &e;
+                            let _ = pooled.connection.close().await;
+                            drop(slot_guard);
+                            continue;
                         }
                     }
-                    continue;
-                }
-                AcquireDecision::Ready => {
-                    let mut inner = self.inner.lock();
-                    if let Some(mut pooled) = inner.idle.pop_front() {
-                        pooled.acquire_count += 1;
-                        inner.active_count += 1;
-                        return Ok(PoolGuard::new(self, pooled));
+
+                    // Re-check pool closed under lock before handing out.
+                    let is_closed = self.inner.lock().closed;
+                    if is_closed {
+                        let _ = pooled.connection.close().await;
+                        drop(slot_guard);
+                        return Err(PgError::Pool(PoolErrorVariant::Closed));
                     }
-                    continue;
+
+                    pooled.acquire_count += 1;
+                    slot_guard.disarm();
+                    return Ok(PoolGuard::new(self, pooled));
                 }
-                AcquireDecision::CreateNew => {
-                    match Self::create_connection(&config_snapshot).await {
-                        Ok(conn) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
-                            if inner.closed {
-                                drop(inner);
-                                let mut conn = conn;
+                AcquireAction::CreateNew => {
+                    // RAII guard ensures pending_count is decremented (and a waiter
+                    // woken) even if this future is cancelled mid-connect.
+                    let mut pending_guard = PendingGuard::new(self);
+
+                    let conn_res = if retry_create {
+                        let retry_policy = crate::reconnect::RetryPolicy::exponential_backoff(
+                            3,
+                            Duration::from_millis(100),
+                            Duration::from_secs(5),
+                        );
+                        Self::create_connection_with_retry(&self.config, &retry_policy).await
+                    } else {
+                        Self::create_connection(&self.config).await
+                    };
+
+                    match conn_res {
+                        Ok(mut conn) => {
+                            let closed_waiter = {
+                                let mut inner = self.inner.lock();
+                                pending_guard.disarm();
+                                inner.pending_count = inner.pending_count.saturating_sub(1);
+                                if inner.closed {
+                                    Some(inner.pop_waiter())
+                                } else {
+                                    inner.active_count += 1;
+                                    inner.total_created += 1;
+                                    #[cfg(feature = "tracing")]
+                                    tracing::debug!(
+                                        target: TARGET_POOL,
+                                        active = inner.active_count,
+                                        idle = inner.idle.len(),
+                                        total_created = inner.total_created,
+                                        "Created new connection for pool"
+                                    );
+                                    None
+                                }
+                            };
+                            if let Some(waiter) = closed_waiter {
+                                if let Some(tx) = waiter {
+                                    let _ = tx.try_send(());
+                                }
                                 let _ = conn.close().await;
                                 return Err(PgError::Pool(PoolErrorVariant::Closed));
                             }
-                            inner.active_count += 1;
-                            inner.total_created += 1;
                             return Ok(PoolGuard::new_fresh(self, conn));
                         }
                         Err(e) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
+                            // PendingGuard::drop decrements pending_count & wakes a waiter.
+                            drop(pending_guard);
+                            if retry_create {
+                                return Err(e);
+                            }
                             return Err(PgError::Pool(PoolErrorVariant::CreateFailed(
                                 e.to_string(),
                             )));
                         }
                     }
                 }
-                AcquireDecision::Exhausted => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(PgError::Pool(PoolErrorVariant::Exhausted));
-                    }
-
-                    self.wait_for_pool_event(deadline.saturating_duration_since(now))
-                        .await;
-                }
-            }
-        }
-    }
-
-    /// Acquire a connection, with automatic reconnection if the first
-    /// available connection is broken.
-    ///
-    /// This extends the basic `acquire()` with reconnection logic:
-    /// 1. Try to get an idle connection
-    /// 2. If it's broken (ping fails), discard it and try the next one
-    /// 3. If all idle connections are broken, create a new one
-    /// 4. If creation fails, retry with the configured retry policy
-    ///
-    /// Unlike `acquire()`, this method always performs a health check
-    /// on idle connections before returning them, regardless of the
-    /// `test_on_acquire` setting.
-    #[must_use = "pool acquisition errors should be checked"]
-    #[allow(clippy::await_holding_lock)]
-    pub async fn acquire_resilient(&self) -> Result<PoolGuard<'_>, PgError> {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(target: TARGET_POOL, "Attempting resilient acquire from pool");
-
-        loop {
-            let (decision, config_snapshot) = {
-                let mut inner = self.inner.lock();
-
-                if inner.closed {
-                    return Err(PgError::Pool(PoolErrorVariant::Closed));
-                }
-
-                // Try idle connections
-                if let Some(pooled) = inner.idle.front() {
-                    if Self::is_expired(pooled, &inner.config) {
-                        (AcquireDecision::DiscardExpired, inner.config.clone())
-                    } else {
-                        // Always health check in acquire_resilient
-                        (AcquireDecision::NeedsHealthCheck, inner.config.clone())
-                    }
-                } else {
-                    // No idle connections
-                    if inner.total() < inner.config.max_size {
-                        inner.pending_count += 1;
-                        (AcquireDecision::CreateNew, inner.config.clone())
-                    } else {
-                        (AcquireDecision::Exhausted, inner.config.clone())
-                    }
-                }
-            }; // borrow dropped here
-
-            match decision {
-                AcquireDecision::DiscardExpired => {
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        let _ = pooled.connection.close().await;
-                    }
-                    continue;
-                }
-                AcquireDecision::NeedsHealthCheck => {
-                    let pooled = {
-                        let mut inner = self.inner.lock();
-                        inner.idle.pop_front()
-                    };
-                    if let Some(mut pooled) = pooled {
-                        match pooled.connection.ping().await {
-                            Ok(()) => {
-                                // Connection is alive
-                                let mut inner = self.inner.lock();
-                                pooled.acquire_count += 1;
-                                inner.active_count += 1;
-
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!(
-                                    target: TARGET_POOL,
-                                    active = inner.active_count,
-                                    idle = inner.idle.len(),
-                                    "Acquired resilient connection from pool"
-                                );
-
-                                return Ok(PoolGuard::new(self, pooled));
-                            }
-                            Err(e) => {
-                                #[cfg(feature = "tracing")]
-                                tracing::debug!(
-                                    target: TARGET_POOL,
-                                    error = %e,
-                                    "Discarding broken connection from pool (resilient acquire)"
-                                );
-                                let _ = &e; // suppress unused warning when tracing is disabled
-                                let _ = pooled.connection.close().await;
-                                continue; // try next idle connection
-                            }
+                AcquireAction::Wait(rx) => {
+                    if let Some(dl) = deadline {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Err(PgError::Pool(PoolErrorVariant::Exhausted));
                         }
+                        Self::wait_on_receiver(rx, dl.saturating_duration_since(now)).await;
                     } else {
-                        continue;
-                    }
-                }
-                AcquireDecision::Ready => {
-                    // Should not reach here in acquire_resilient
-                    // (we always do health check), but handle it anyway
-                    let mut inner = self.inner.lock();
-                    if let Some(mut pooled) = inner.idle.pop_front() {
-                        pooled.acquire_count += 1;
-                        inner.active_count += 1;
-                        return Ok(PoolGuard::new(self, pooled));
-                    } else {
-                        drop(inner);
-                        continue;
-                    }
-                }
-                AcquireDecision::CreateNew => {
-                    // Create with retry policy
-                    let retry_policy = crate::reconnect::RetryPolicy::exponential_backoff(
-                        3,
-                        std::time::Duration::from_millis(100),
-                        std::time::Duration::from_secs(5),
-                    );
-
-                    match Self::create_connection_with_retry(&config_snapshot, &retry_policy).await
-                    {
-                        Ok(conn) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
-                            if inner.closed {
-                                drop(inner);
-                                let mut conn = conn;
-                                let _ = conn.close().await;
-                                return Err(PgError::Pool(PoolErrorVariant::Closed));
-                            }
-                            inner.active_count += 1;
-                            inner.total_created += 1;
-                            return Ok(PoolGuard::new_fresh(self, conn));
-                        }
-                        Err(e) => {
-                            let mut inner = self.inner.lock();
-                            inner.pending_count = inner.pending_count.saturating_sub(1);
-                            return Err(e);
-                        }
-                    }
-                }
-                AcquireDecision::Exhausted => {
-                    if let Some(timeout) = config_snapshot.acquire_timeout {
-                        return self.acquire_with_timeout(timeout).await;
-                    } else {
-                        return Err(PgError::Pool(PoolErrorVariant::Exhausted));
+                        // Overflowed Instant::now() + Duration::MAX: wait effectively forever.
+                        let _ = rx.recv().await;
                     }
                 }
             }
@@ -712,156 +564,158 @@ impl Pool {
         false
     }
 
-    /// Create a new connection with retry policy.
-    async fn create_connection_with_retry(
-        config: &PoolConfig,
-        retry_policy: &crate::reconnect::RetryPolicy,
-    ) -> Result<Connection, PgError> {
-        let mut conn =
-            crate::Connection::connect_with_retry(&config.connection, retry_policy).await?;
+    /// Internal: release a connection back to the pool, preserving its metadata.
+    ///
+    /// Keeps `active_count` held via `ActiveSlotGuard` during async reset so
+    /// the pool can never exceed `max_size` while connections are resetting.
+    pub(crate) async fn release_with_metadata(&self, mut acquired: AcquiredConnection) {
+        let mut slot_guard = ActiveSlotGuard::new(self);
 
-        if let Some(ref sql) = config.after_connect {
-            conn.execute(sql).await?;
-            conn.set_reconnect_init_sql(sql.clone());
+        if self.inner.lock().closed {
+            let _ = acquired.connection.close().await;
+            drop(slot_guard);
+            return;
         }
 
-        Ok(conn)
-    }
-
-    /// Internal: release a connection back to the pool, preserving its creation time.
-    ///
-    /// This method carefully avoids holding a lock guard across `.await` points.
-    #[allow(clippy::await_holding_lock)]
-    pub(crate) async fn release_with_metadata(&self, mut acquired: AcquiredConnection) {
-        // Step 1: Decrement active count (sync, no await)
+        // Discard connections that are broken/closed or in a non-idle protocol
+        // state (e.g. CopyIn/CopyOut) that cannot be safely reset.
+        if acquired.connection.is_closed()
+            || !acquired.connection.is_alive()
+            || (!acquired.connection.is_idle() && !acquired.connection.needs_recovery())
         {
-            let mut inner = self.inner.lock();
-            inner.active_count = inner.active_count.saturating_sub(1);
-
-            // Don't return connections to a closed pool
-            if inner.closed {
-                drop(inner);
-                let _ = acquired.connection.close().await;
-                return;
-            }
-        } // borrow dropped
-
-        // Step 2: Check connection state before attempting reset.
-        // Connections in CopyIn, CopyOut, Streaming, or active query states
-        // cannot be synchronously reset and must be discarded.
-        if !acquired.connection.is_idle() {
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 target: TARGET_POOL,
                 state = ?acquired.connection.state(),
-                "Discarding connection on release: not idle (cannot reset)"
+                "Discarding connection on release: broken or non-idle"
             );
             let _ = acquired.connection.close().await;
+            drop(slot_guard);
             self.maintain_min_idle().await;
             return;
         }
 
-        // Step 3: Reset connection state (async — no borrow held)
-        let config_snapshot = {
-            let inner = self.inner.lock();
-            inner.config.clone()
-        };
-        let should_keep = match Self::reset_connection(&mut acquired.connection, &config_snapshot)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
+        // Check max_lifetime before doing reset work
+        if let Some(max_life) = self.config.max_lifetime {
+            if acquired.created_at.elapsed() > max_life {
                 #[cfg(feature = "tracing")]
-                tracing::debug!(target: TARGET_POOL, error = %e, "Discarding connection: reset failed on release");
-                let _ = &e; // suppress unused warning when tracing is disabled
-                false
+                tracing::debug!(
+                    target: TARGET_POOL,
+                    age_secs = acquired.created_at.elapsed().as_secs(),
+                    "Discarding connection on return: exceeded max_lifetime"
+                );
+                let _ = acquired.connection.close().await;
+                drop(slot_guard);
+                self.maintain_min_idle().await;
+                return;
             }
-        };
+        }
 
-        if !should_keep {
+        // Reset connection state (async — no lock held, active_count still reserved)
+        if let Err(e) = Self::reset_connection(&mut acquired.connection, &self.config).await {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(
+                target: TARGET_POOL,
+                error = %e,
+                "Discarding connection: reset failed on release"
+            );
+            let _ = &e;
             let _ = acquired.connection.close().await;
+            drop(slot_guard);
             self.maintain_min_idle().await;
             return;
         }
 
-        // Step 3b: Check max_lifetime before returning (sync check, no await)
-        {
-            let inner = self.inner.lock();
-            if let Some(max_life) = inner.config.max_lifetime {
-                if acquired.created_at.elapsed() > max_life {
-                    #[cfg(feature = "tracing")]
-                    tracing::debug!(
-                        target: TARGET_POOL,
-                        age_secs = acquired.created_at.elapsed().as_secs(),
-                        "Discarding connection on return: exceeded max_lifetime"
-                    );
-                    drop(inner);
-                    let _ = acquired.connection.close().await;
-                    self.maintain_min_idle().await;
-                    return;
-                }
+        // Re-check closed under lock and atomically move from active -> idle.
+        let (to_close, waiter) = {
+            let mut inner = self.inner.lock();
+            slot_guard.disarm();
+            inner.active_count = inner.active_count.saturating_sub(1);
+
+            if inner.closed {
+                (Some(acquired.connection), inner.pop_waiter())
+            } else {
+                let now = Instant::now();
+                inner.idle.push_back(PooledConnection {
+                    connection: acquired.connection,
+                    created_at: acquired.created_at,
+                    last_used_at: now,
+                    acquire_count: acquired.acquire_count,
+                    needs_reset: false,
+                });
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    target: TARGET_POOL,
+                    active = inner.active_count,
+                    idle = inner.idle.len(),
+                    "Returned connection to pool (with metadata)"
+                );
+                (None, inner.pop_waiter())
             }
-        } // borrow dropped
+        };
 
-        // Step 4: Return to idle pool with preserved created_at (sync, no await)
-        let mut inner = self.inner.lock();
-        let now = Instant::now();
-        inner.idle.push_back(PooledConnection {
-            connection: acquired.connection,
-            created_at: acquired.created_at, // preserved!
-            last_used_at: now,
-            acquire_count: 0,
-        });
-
-        #[cfg(feature = "tracing")]
-        tracing::debug!(
-            target: TARGET_POOL,
-            active = inner.active_count,
-            idle = inner.idle.len(),
-            "Returned connection to pool (with metadata)"
-        );
-        drop(inner);
-        self.notify_waiters();
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(());
+        }
+        if let Some(mut conn) = to_close {
+            let _ = conn.close().await;
+        }
     }
 
     /// Ensure `min_idle` connections are maintained by creating new ones if needed.
-    #[allow(clippy::await_holding_lock)]
     async fn maintain_min_idle(&self) {
-        let config = {
+        {
             let mut inner = self.inner.lock();
-            if inner.closed || inner.idle.len() + inner.pending_count >= inner.config.min_idle {
+            if inner.closed
+                || inner.idle.len() + inner.pending_count >= self.config.min_idle
+                || inner.total() >= self.config.max_size
+            {
                 return;
             }
             inner.pending_count += 1;
-            inner.config.clone()
-        };
+        }
 
-        match Self::create_connection(&config).await {
+        let mut pending_guard = PendingGuard::new(self);
+
+        match Self::create_connection(&self.config).await {
             Ok(new_conn) => {
-                let mut inner = self.inner.lock();
-                inner.pending_count = inner.pending_count.saturating_sub(1);
-                if inner.closed || inner.idle.len() >= inner.config.min_idle {
-                    drop(inner);
-                    let mut new_conn = new_conn;
-                    let _ = new_conn.close().await;
-                    return;
+                let (to_close, waiter) = {
+                    let mut inner = self.inner.lock();
+                    pending_guard.disarm();
+                    inner.pending_count = inner.pending_count.saturating_sub(1);
+                    if inner.closed
+                        || inner.idle.len() >= self.config.min_idle
+                        || inner.total() >= self.config.max_size
+                    {
+                        (Some(new_conn), inner.pop_waiter())
+                    } else {
+                        let now = Instant::now();
+                        inner.idle.push_back(PooledConnection {
+                            connection: new_conn,
+                            created_at: now,
+                            last_used_at: now,
+                            acquire_count: 0,
+                            needs_reset: false,
+                        });
+                        inner.total_created += 1;
+                        (None, inner.pop_waiter())
+                    }
+                };
+                if let Some(tx) = waiter {
+                    let _ = tx.try_send(());
                 }
-                let now = Instant::now();
-                inner.idle.push_back(PooledConnection {
-                    connection: new_conn,
-                    created_at: now,
-                    last_used_at: now,
-                    acquire_count: 0,
-                });
-                inner.total_created += 1;
-                drop(inner);
-                self.notify_waiters();
+                if let Some(mut conn) = to_close {
+                    let _ = conn.close().await;
+                }
             }
             Err(e) => {
-                let mut inner = self.inner.lock();
-                inner.pending_count = inner.pending_count.saturating_sub(1);
+                drop(pending_guard);
                 #[cfg(feature = "tracing")]
-                tracing::warn!(target: TARGET_POOL, error = %e, "Failed to create replacement connection for pool");
+                tracing::warn!(
+                    target: TARGET_POOL,
+                    error = %e,
+                    "Failed to create replacement connection for pool"
+                );
                 let _ = e;
             }
         }
@@ -869,37 +723,70 @@ impl Pool {
 
     /// Reset a connection to a clean state before returning it to the pool.
     async fn reset_connection(conn: &mut Connection, config: &PoolConfig) -> Result<(), PgError> {
-        // Roll back any in-flight transaction
-        if conn.transaction_status() != TransactionStatus::Idle {
-            conn.execute("ROLLBACK").await?;
+        if conn.needs_recovery() {
+            conn.recover().await?;
         }
 
-        // Run before_return hook
+        // Roll back any open or aborted transaction first.
+        if conn.transaction_status() != TransactionStatus::Idle || conn.needs_rollback() {
+            conn.needs_rollback = false;
+            conn.pending_close_portals.clear();
+            if conn.transaction_status() != TransactionStatus::Idle {
+                conn.rollback_internal().await?;
+            }
+        } else if !conn.pending_close_portals.is_empty() {
+            let portals = std::mem::take(&mut conn.pending_close_portals);
+            for portal in portals {
+                conn.close_portal_by_name(&portal).await?;
+            }
+        }
+
+        // Run custom before_return hook, or DISCARD ALL when reset_on_return is enabled.
         if let Some(ref sql) = config.before_return {
             conn.execute(sql).await?;
+        } else if config.reset_on_return {
+            conn.execute("DISCARD ALL").await?;
+            let _ = conn.statement_cache.clear();
+            if let Some(ref init_sql) = config.after_connect {
+                conn.execute(init_sql).await?;
+            }
+        }
+
+        // Clear per-checkout local state.
+        conn.notification_queue.clear();
+        conn.clear_notice_handler();
+        conn.session_state.clear();
+        if let Some(ref init_sql) = config.after_connect {
+            conn.session_state.set_reconnect_init_sql(init_sql.clone());
+        }
+
+        if !conn.is_clean_for_pool() {
+            return Err(PgError::InvalidState(
+                "connection remained dirty after pool reset".into(),
+            ));
         }
 
         Ok(())
     }
 
-    /// Close the pool: discard all idle connections and prevent new acquisitions.
-    ///
-    /// Active connections (currently checked out) are not affected — they
-    /// will be discarded when their guards are dropped or released.
-    #[allow(clippy::await_holding_lock)]
+    /// Close the pool: discard all idle connections, prevent new acquisitions,
+    /// and wake all waiting `acquire()` callers immediately.
     pub async fn close(&self) {
         #[cfg(feature = "tracing")]
         tracing::info!(target: TARGET_POOL, "Closing connection pool");
 
-        // Step 1: Mark closed and drain idle queue (sync)
-        let to_close: Vec<_> = {
+        let (to_close, waiters): (Vec<_>, Vec<_>) = {
             let mut inner = self.inner.lock();
             inner.closed = true;
-            inner.idle.drain(..).collect()
-        }; // borrow dropped
-        self.notify_waiters();
+            let to_close = inner.idle.drain(..).collect();
+            let waiters = inner.drain_waiters();
+            (to_close, waiters)
+        };
 
-        // Step 2: Close all connections (async, no borrow held)
+        for tx in waiters {
+            let _ = tx.try_send(());
+        }
+
         for mut pooled in to_close {
             let _ = pooled.connection.close().await;
         }
@@ -923,27 +810,22 @@ impl Pool {
         PoolStatus {
             idle: inner.idle.len(),
             active: inner.active_count,
+            pending: inner.pending_count,
             total_created: inner.total_created,
-            max_size: inner.config.max_size,
+            max_size: self.config.max_size,
             closed: inner.closed,
         }
     }
 
     /// Perform lazy maintenance: discard expired idle connections.
-    ///
-    /// This is called automatically during `acquire()`, but can also be
-    /// called manually if you want to clean up the pool without acquiring
-    /// a connection.
-    #[allow(clippy::await_holding_lock)]
     pub async fn maintain(&self) {
         #[cfg(feature = "tracing")]
         tracing::debug!(target: TARGET_POOL, "Running pool maintenance");
 
-        // Single lock acquisition to avoid TOCTOU race
-        let (to_keep, to_discard) = {
+        let (to_discard, waiter) = {
             let mut inner = self.inner.lock();
-            let max_lifetime = inner.config.max_lifetime;
-            let idle_timeout = inner.config.idle_timeout;
+            let max_lifetime = self.config.max_lifetime;
+            let idle_timeout = self.config.idle_timeout;
 
             let all: Vec<_> = inner.idle.drain(..).collect();
             let (keep, discard): (Vec<_>, Vec<_>) = all.into_iter().partition(|pooled| {
@@ -956,33 +838,184 @@ impl Pool {
                 !over_lifetime && !over_idle
             });
 
-            // Put kept connections back immediately
             inner.idle = keep.into_iter().collect();
+            let waiter = if !discard.is_empty() {
+                inner.pop_waiter()
+            } else {
+                None
+            };
+            (discard, waiter)
+        };
 
-            (true, discard)
-        }; // borrow dropped here
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(());
+        }
 
-        let _ = to_keep; // partition already handled
-
-        // Close discarded connections (async, no borrow held)
         for mut pooled in to_discard {
             let _ = pooled.connection.close().await;
             #[cfg(feature = "tracing")]
-            tracing::debug!(target: TARGET_POOL, "Discarded expired idle connection during maintenance");
+            tracing::debug!(
+                target: TARGET_POOL,
+                "Discarded expired idle connection during maintenance"
+            );
         }
     }
 }
 
-/// Internal decision enum for the acquire loop.
-enum AcquireDecision {
-    /// The front idle connection has expired and should be discarded.
-    DiscardExpired,
-    /// Connection needs a health check (ping) before it can be used.
-    NeedsHealthCheck,
-    /// Connection is ready to be used (no health check needed).
-    Ready,
-    /// No idle connections available; need to create a new one.
+/// Internal action determined atomically under the pool mutex.
+enum AcquireAction {
+    Ready(PooledConnection),
+    DiscardExpired(PooledConnection),
+    CheckAndPrepare(PooledConnection),
     CreateNew,
-    /// Pool is at max_size with no idle connections.
-    Exhausted,
+    Wait(Receiver<()>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_cmd(tag: &str) -> Vec<u8> {
+        let mut buf = vec![b'C'];
+        let mut body = Vec::new();
+        body.extend_from_slice(tag.as_bytes());
+        body.push(0);
+        buf.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    fn build_ready(status: u8) -> Vec<u8> {
+        vec![b'Z', 0, 0, 0, 5, status]
+    }
+
+    #[tokio::test]
+    async fn test_dropped_guard_with_open_transaction_is_discarded_not_leaked() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&build_cmd("BEGIN"));
+        data.extend_from_slice(&build_ready(b'T'));
+        let conn = Connection::from_mock_data(data);
+
+        let cfg = PoolConfig::default()
+            .max_size(1)
+            .test_on_acquire(false)
+            .reset_on_return(false);
+        let pool = Pool::from_mock_connections(cfg, vec![conn]);
+
+        {
+            let mut guard = pool.acquire().await.unwrap();
+            guard.execute("BEGIN").await.unwrap();
+            assert_eq!(guard.transaction_status(), TransactionStatus::InTransaction);
+            // Drop without release()!
+        }
+
+        let status = pool.status();
+        assert_eq!(status.active, 0);
+        assert_eq!(
+            status.idle, 0,
+            "dirty connection with open transaction must be discarded, not returned to idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dropped_guard_with_clean_connection_returns_and_resets_on_next_acquire() {
+        let mut data = Vec::new();
+        // Second acquire will run reset_connection -> DISCARD ALL
+        data.extend_from_slice(&build_cmd("DISCARD ALL"));
+        data.extend_from_slice(&build_ready(b'I'));
+        let conn = Connection::from_mock_data(data);
+
+        let cfg = PoolConfig::default()
+            .max_size(1)
+            .test_on_acquire(false)
+            .reset_on_return(true);
+        let pool = Pool::from_mock_connections(cfg, vec![conn]);
+
+        {
+            let _guard = pool.acquire().await.unwrap();
+            // Drop cleanly without release()
+        }
+
+        assert_eq!(pool.status().idle, 1);
+        assert_eq!(pool.status().active, 0);
+
+        // Next acquire triggers reset_connection (DISCARD ALL) because needs_reset == true
+        let guard2 = pool.acquire().await.unwrap();
+        assert_eq!(guard2.transaction_status(), TransactionStatus::Idle);
+        let _ = guard2.detach();
+    }
+
+    #[tokio::test]
+    async fn test_pool_close_wakes_all_waiters() {
+        let conn = Connection::from_mock_data(Vec::new());
+        let cfg = PoolConfig::default()
+            .max_size(1)
+            .test_on_acquire(false)
+            .reset_on_return(false)
+            .acquire_timeout(Some(Duration::from_secs(30)));
+        let pool = Arc::new(Pool::from_mock_connections(cfg, vec![conn]));
+
+        // Hold the only slot
+        let guard = pool.acquire().await.unwrap();
+
+        let p1 = Arc::clone(&pool);
+        let p2 = Arc::clone(&pool);
+        let t1 = tokio::spawn(async move { p1.acquire().await.is_err() });
+        let t2 = tokio::spawn(async move { p2.acquire().await.is_err() });
+
+        // Give tasks a moment to register in waiters queue
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        pool.close().await;
+
+        let r1 = tokio::time::timeout(Duration::from_secs(2), t1)
+            .await
+            .expect("waiter 1 should wake promptly on close")
+            .unwrap();
+        let r2 = tokio::time::timeout(Duration::from_secs(2), t2)
+            .await
+            .expect("waiter 2 should wake promptly on close")
+            .unwrap();
+        assert!(r1 && r2);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_pending_guard_releases_capacity_on_drop() {
+        let cfg = PoolConfig::default().max_size(1).test_on_acquire(false);
+        let pool = Pool::from_mock_connections(cfg, Vec::new());
+
+        {
+            pool.inner.lock().pending_count += 1;
+            let _guard = PendingGuard::new(&pool);
+            assert_eq!(pool.status().pending, 1);
+            assert_eq!(pool.status().available(), 0);
+        }
+
+        assert_eq!(pool.status().pending, 0);
+        assert_eq!(pool.status().available(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_timeout_duration_max_does_not_panic() {
+        let conn = Connection::from_mock_data(Vec::new());
+        let cfg = PoolConfig::default()
+            .max_size(1)
+            .test_on_acquire(false)
+            .reset_on_return(false)
+            .acquire_timeout(Some(Duration::MAX));
+        let pool = Arc::new(Pool::from_mock_connections(cfg, vec![conn]));
+        let guard = pool.acquire().await.unwrap();
+
+        let p = Arc::clone(&pool);
+        let waiter = tokio::spawn(async move { p.acquire().await.is_err() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        pool.close().await;
+
+        assert!(tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake on close")
+            .unwrap());
+        drop(guard);
+    }
 }

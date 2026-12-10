@@ -11,6 +11,7 @@ pub struct PoolConfig {
     pub(crate) max_lifetime: Option<Duration>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) test_on_acquire: bool,
+    pub(crate) reset_on_return: bool,
     pub(crate) after_connect: Option<String>,
     pub(crate) before_return: Option<String>,
 }
@@ -25,6 +26,7 @@ impl Default for PoolConfig {
             max_lifetime: Some(Duration::from_secs(1800)),
             idle_timeout: Some(Duration::from_secs(600)),
             test_on_acquire: true,
+            reset_on_return: true,
             after_connect: None,
             before_return: None,
         }
@@ -64,6 +66,18 @@ impl PoolConfig {
 
     pub fn test_on_acquire(mut self, test_on_acquire: bool) -> Self {
         self.test_on_acquire = test_on_acquire;
+        self
+    }
+
+    /// Control whether the pool runs `DISCARD ALL` when returning a connection
+    /// (unless a custom `before_return` hook is configured).
+    ///
+    /// Defaults to `true` so session GUCs, temporary tables, `LISTEN`
+    /// subscriptions, advisory locks, and prepared statements never leak
+    /// between pool users. If `after_connect` is also configured, it is
+    /// replayed after `DISCARD ALL`.
+    pub fn reset_on_return(mut self, reset_on_return: bool) -> Self {
+        self.reset_on_return = reset_on_return;
         self
     }
 
@@ -108,6 +122,7 @@ mod tests {
         assert_eq!(config.max_lifetime, Some(Duration::from_secs(1800)));
         assert_eq!(config.idle_timeout, Some(Duration::from_secs(600)));
         assert!(config.test_on_acquire);
+        assert!(config.reset_on_return);
         assert!(config.after_connect.is_none());
         assert!(config.before_return.is_none());
     }
@@ -121,6 +136,7 @@ mod tests {
             .max_lifetime(Some(Duration::from_secs(3600)))
             .idle_timeout(Some(Duration::from_secs(300)))
             .test_on_acquire(false)
+            .reset_on_return(false)
             .after_connect("SET timezone = 'UTC'")
             .before_return("RESET ALL");
 
@@ -130,6 +146,7 @@ mod tests {
         assert_eq!(config.max_lifetime, Some(Duration::from_secs(3600)));
         assert_eq!(config.idle_timeout, Some(Duration::from_secs(300)));
         assert!(!config.test_on_acquire);
+        assert!(!config.reset_on_return);
         assert_eq!(
             config.after_connect.as_deref(),
             Some("SET timezone = 'UTC'")

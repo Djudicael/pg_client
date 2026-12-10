@@ -6,13 +6,12 @@
 
 use std::sync::Arc;
 
-use crate::protocol::{BackendMessage, TransactionStatus};
-
 use crate::connection::{Connection, ConnectionState};
 use crate::error::{PgError, PgServerError, Result};
+use crate::protocol::{BackendMessage, TransactionStatus};
+use crate::query::read_row_description;
 use crate::query::result::CommandTag;
 use crate::query::row::{FieldDescription, Row};
-use crate::query::{read_data_row, read_row_description};
 
 #[cfg(feature = "tracing")]
 use crate::tracing_ext::TARGET_QUERY;
@@ -38,17 +37,16 @@ enum RowStreamState {
 ///
 /// If the stream is dropped before being fully consumed, the connection is
 /// left in an inconsistent state. The [`Connection::needs_recovery`] flag is
-/// set, and you must call [`Connection::recover`] before using the connection
-/// again. To avoid this, either consume the stream fully or call
-/// [`RowStream::consume`] before dropping.
+/// set, and you must call [`Connection::recover`] (or issue the next query,
+/// which recovers automatically) before reusing the connection. To avoid this,
+/// either consume the stream fully or call [`RowStream::consume`] before
+/// dropping.
 #[non_exhaustive]
 pub struct RowStream<'a> {
     conn: &'a mut Connection,
     columns: Option<Arc<Vec<FieldDescription>>>,
     state: RowStreamState,
     /// Whether this stream was created via the extended query protocol.
-    /// Used to determine protocol-specific behavior (e.g., portal-based
-    /// fetch with `max_rows` for cursor streaming in a future iteration).
     #[allow(dead_code)]
     extended_protocol: bool,
     /// Number of rows fetched so far (for tracing).
@@ -120,6 +118,43 @@ impl<'a> RowStream<'a> {
         }
     }
 
+    /// Create a new `RowStream` for an extended query where `CommandComplete`
+    /// or `EmptyQueryResponse` was already consumed during the preamble and
+    /// only `ReadyForQuery` remains on the wire.
+    pub(crate) fn new_extended_finishing(
+        conn: &'a mut Connection,
+        columns: Option<Arc<Vec<FieldDescription>>>,
+        command_tag: CommandTag,
+    ) -> Self {
+        RowStream {
+            conn,
+            columns,
+            state: RowStreamState::Finishing { command_tag },
+            extended_protocol: true,
+            rows_fetched: 0,
+            #[cfg(feature = "tracing")]
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Create a new `RowStream` that is already complete (e.g. `ReadyForQuery`
+    /// was already received during the preamble).
+    pub(crate) fn new_extended_done(
+        conn: &'a mut Connection,
+        columns: Option<Arc<Vec<FieldDescription>>>,
+        command_tag: CommandTag,
+    ) -> Self {
+        RowStream {
+            conn,
+            columns,
+            state: RowStreamState::Done { command_tag },
+            extended_protocol: true,
+            rows_fetched: 0,
+            #[cfg(feature = "tracing")]
+            started_at: std::time::Instant::now(),
+        }
+    }
+
     /// Fetch the next row from the stream.
     ///
     /// Returns `Ok(Some(row))` when a row is available, `Ok(None)` when the
@@ -134,11 +169,16 @@ impl<'a> RowStream<'a> {
                 }
 
                 RowStreamState::WaitingForDescription => {
-                    let msg = self
-                        .conn
-                        .codec
-                        .read_message(&mut self.conn.transport)
-                        .await?;
+                    let msg = match self.conn.read_msg().await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.state = RowStreamState::Error;
+                            return Err(e);
+                        }
+                    };
+                    if self.conn.handle_async_message(&msg) {
+                        continue;
+                    }
                     match msg {
                         BackendMessage::RowDescription(body) => {
                             self.columns = Some(Arc::new(read_row_description(body)?));
@@ -153,38 +193,29 @@ impl<'a> RowStream<'a> {
                                 command_tag: CommandTag::default(),
                             };
                         }
+                        BackendMessage::ReadyForQuery(body) => {
+                            let status = TransactionStatus::from_u8(body.status())
+                                .unwrap_or(TransactionStatus::Idle);
+                            self.conn.on_ready_for_query(status);
+                            self.state = RowStreamState::Done {
+                                command_tag: CommandTag::default(),
+                            };
+                            return Ok(None);
+                        }
                         BackendMessage::ErrorResponse(body) => {
                             let server_err =
                                 PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                             self.conn.read_until_ready().await?;
-                            self.conn.state = ConnectionState::Idle;
                             self.state = RowStreamState::Error;
-                            return Err(PgError::Server(Box::new(server_err)));
+                            let err = PgError::Server(Box::new(server_err));
+                            self.conn.mark_broken_if_needed(&err);
+                            return Err(err);
                         }
-                        BackendMessage::NotificationResponse(body) => {
-                            self.conn.notification_queue.push_back(
-                                crate::notification::Notification {
-                                    process_id: body.process_id(),
-                                    channel: body.channel().unwrap_or("").to_string(),
-                                    payload: body.message().unwrap_or("").to_string(),
-                                },
-                            );
-                            continue;
-                        }
-                        BackendMessage::NoticeResponse(body) => {
-                            if let Ok(notice) = crate::query::Notice::from_fields(&body) {
-                                self.conn.handle_notice(&notice);
-                            }
-                            continue;
-                        }
-                        BackendMessage::ParameterStatus(body) => {
-                            if let (Ok(name), Ok(value)) = (body.name(), body.value()) {
-                                self.conn
-                                    .server_params
-                                    .params
-                                    .insert(name.to_string(), value.to_string());
-                            }
-                            continue;
+                        BackendMessage::CopyInResponse(_) => {
+                            self.state = RowStreamState::Error;
+                            self.conn.health.mark_broken();
+                            self.conn.state = ConnectionState::Closed;
+                            return Err(PgError::Protocol(crate::protocol::ProtocolError::ProtocolViolation("unexpected CopyInResponse during query; use Connection::copy_in instead".into())));
                         }
                         BackendMessage::ParseComplete
                         | BackendMessage::BindComplete
@@ -196,54 +227,55 @@ impl<'a> RowStream<'a> {
                 }
 
                 RowStreamState::ReceivingRows => {
-                    let msg = self
-                        .conn
-                        .codec
-                        .read_message(&mut self.conn.transport)
-                        .await?;
+                    let msg = match self.conn.read_msg().await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.state = RowStreamState::Error;
+                            return Err(e);
+                        }
+                    };
+                    if self.conn.handle_async_message(&msg) {
+                        continue;
+                    }
                     match msg {
                         BackendMessage::DataRow(body) => {
-                            let values = read_data_row(body)?;
                             let cols = self.columns.clone().unwrap_or_default();
+                            let row = Row::from_data_row(cols, body)?;
                             self.rows_fetched += 1;
-                            return Ok(Some(Row::new(cols, values)));
+                            return Ok(Some(row));
                         }
                         BackendMessage::CommandComplete(body) => {
                             let tag = CommandTag::new(body.tag().unwrap_or("").into());
                             self.state = RowStreamState::Finishing { command_tag: tag };
                         }
+                        BackendMessage::EmptyQueryResponse => {
+                            self.state = RowStreamState::Finishing {
+                                command_tag: CommandTag::default(),
+                            };
+                        }
+                        BackendMessage::ReadyForQuery(body) => {
+                            let status = TransactionStatus::from_u8(body.status())
+                                .unwrap_or(TransactionStatus::Idle);
+                            self.conn.on_ready_for_query(status);
+                            self.state = RowStreamState::Done {
+                                command_tag: CommandTag::default(),
+                            };
+                            return Ok(None);
+                        }
                         BackendMessage::ErrorResponse(body) => {
                             let server_err =
                                 PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                             self.conn.read_until_ready().await?;
-                            self.conn.state = ConnectionState::Idle;
                             self.state = RowStreamState::Error;
-                            return Err(PgError::Server(Box::new(server_err)));
+                            let err = PgError::Server(Box::new(server_err));
+                            self.conn.mark_broken_if_needed(&err);
+                            return Err(err);
                         }
-                        BackendMessage::NotificationResponse(body) => {
-                            self.conn.notification_queue.push_back(
-                                crate::notification::Notification {
-                                    process_id: body.process_id(),
-                                    channel: body.channel().unwrap_or("").to_string(),
-                                    payload: body.message().unwrap_or("").to_string(),
-                                },
-                            );
-                            continue;
-                        }
-                        BackendMessage::NoticeResponse(body) => {
-                            if let Ok(notice) = crate::query::Notice::from_fields(&body) {
-                                self.conn.handle_notice(&notice);
-                            }
-                            continue;
-                        }
-                        BackendMessage::ParameterStatus(body) => {
-                            if let (Ok(name), Ok(value)) = (body.name(), body.value()) {
-                                self.conn
-                                    .server_params
-                                    .params
-                                    .insert(name.to_string(), value.to_string());
-                            }
-                            continue;
+                        BackendMessage::CopyInResponse(_) => {
+                            self.state = RowStreamState::Error;
+                            self.conn.health.mark_broken();
+                            self.conn.state = ConnectionState::Closed;
+                            return Err(PgError::Protocol(crate::protocol::ProtocolError::ProtocolViolation("unexpected CopyInResponse during query; use Connection::copy_in instead".into())));
                         }
                         BackendMessage::PortalSuspended => {
                             continue;
@@ -253,11 +285,16 @@ impl<'a> RowStream<'a> {
                 }
 
                 RowStreamState::Finishing { .. } => {
-                    let msg = self
-                        .conn
-                        .codec
-                        .read_message(&mut self.conn.transport)
-                        .await?;
+                    let msg = match self.conn.read_msg().await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.state = RowStreamState::Error;
+                            return Err(e);
+                        }
+                    };
+                    if self.conn.handle_async_message(&msg) {
+                        continue;
+                    }
                     match msg {
                         BackendMessage::ReadyForQuery(body) => {
                             let tag =
@@ -265,10 +302,9 @@ impl<'a> RowStream<'a> {
                                     RowStreamState::Finishing { command_tag } => command_tag,
                                     _ => CommandTag::default(),
                                 };
-                            self.conn.transaction_status =
-                                TransactionStatus::from_u8(body.status())
-                                    .unwrap_or(TransactionStatus::Idle);
-                            self.conn.state = ConnectionState::Idle;
+                            let status = TransactionStatus::from_u8(body.status())
+                                .unwrap_or(TransactionStatus::Idle);
+                            self.conn.on_ready_for_query(status);
                             self.state = RowStreamState::Done { command_tag: tag };
                             #[cfg(feature = "tracing")]
                             tracing::info!(
@@ -282,42 +318,21 @@ impl<'a> RowStream<'a> {
                         }
                         BackendMessage::ErrorResponse(body) => {
                             // The server sent an error after CommandComplete but
-                            // before ReadyForQuery. This can happen with certain
-                            // PostgreSQL error conditions (e.g., cursor errors,
-                            // constraint violations in multi-statement queries).
-                            // We must surface this error rather than silently
-                            // discarding it.
+                            // before ReadyForQuery (e.g., constraint violation in
+                            // a multi-statement query). Surface it cleanly.
                             let server_err =
                                 PgServerError::from_error_body(&body).map_err(PgError::Io)?;
                             self.conn.read_until_ready().await?;
-                            self.conn.state = ConnectionState::Idle;
                             self.state = RowStreamState::Error;
-                            return Err(PgError::Server(Box::new(server_err)));
+                            let err = PgError::Server(Box::new(server_err));
+                            self.conn.mark_broken_if_needed(&err);
+                            return Err(err);
                         }
-                        BackendMessage::NotificationResponse(body) => {
-                            self.conn.notification_queue.push_back(
-                                crate::notification::Notification {
-                                    process_id: body.process_id(),
-                                    channel: body.channel().unwrap_or("").to_string(),
-                                    payload: body.message().unwrap_or("").to_string(),
-                                },
-                            );
-                            continue;
-                        }
-                        BackendMessage::NoticeResponse(body) => {
-                            if let Ok(notice) = crate::query::Notice::from_fields(&body) {
-                                self.conn.handle_notice(&notice);
-                            }
-                            continue;
-                        }
-                        BackendMessage::ParameterStatus(body) => {
-                            if let (Ok(name), Ok(value)) = (body.name(), body.value()) {
-                                self.conn
-                                    .server_params
-                                    .params
-                                    .insert(name.to_string(), value.to_string());
-                            }
-                            continue;
+                        BackendMessage::CopyInResponse(_) => {
+                            self.state = RowStreamState::Error;
+                            self.conn.health.mark_broken();
+                            self.conn.state = ConnectionState::Closed;
+                            return Err(PgError::Protocol(crate::protocol::ProtocolError::ProtocolViolation("unexpected CopyInResponse during query; use Connection::copy_in instead".into())));
                         }
                         _ => continue,
                     }
@@ -362,7 +377,7 @@ impl<'a> RowStream<'a> {
 
 impl<'a> Drop for RowStream<'a> {
     fn drop(&mut self) {
-        if !self.is_done() {
+        if !self.is_done() && !self.conn.is_closed() {
             #[cfg(feature = "tracing")]
             if !std::thread::panicking() {
                 tracing::warn!(target: TARGET_QUERY, "RowStream dropped without full consumption; connection may need recovery");
@@ -375,30 +390,9 @@ impl<'a> Drop for RowStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{Codec, ServerParams};
-    use crate::config::Config;
-    use crate::connection::ConnectionState;
-    use crate::transport::{BufferedTransport, ClientTransport, MockTransport, PgTransport};
-    use std::collections::VecDeque;
 
     fn make_connection(read_data: Vec<u8>) -> Connection {
-        let transport = PgTransport::Plain(BufferedTransport::new(ClientTransport::Mock(
-            MockTransport::new(read_data),
-        )));
-        Connection {
-            transport,
-            codec: Codec::new(),
-            server_params: ServerParams::default(),
-            state: ConnectionState::Idle,
-            config: Config::new(),
-            transaction_status: TransactionStatus::Idle,
-            notification_queue: VecDeque::new(),
-            notice_handler: None,
-            statement_counter: 0,
-            needs_recovery: false,
-            health: crate::reconnect::session::ConnectionHealth::new(),
-            session_state: crate::reconnect::session::SessionState::new(),
-        }
+        Connection::from_mock_data(read_data)
     }
 
     fn build_row_description_msg(fields: &[(&str, u32)]) -> Vec<u8> {
