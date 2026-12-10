@@ -894,6 +894,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1509,7 +1515,7 @@ name = "integration-tests"
 version = "0.4.0"
 dependencies = [
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.3.0",
  "pretty_assertions",
  "tokio",
  "tracing-subscriber",
@@ -2058,7 +2064,7 @@ dependencies = [
  "base64 0.23.1",
  "byteorder",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "hmac",
  "md-5",
  "memchr",
@@ -2074,7 +2080,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
 dependencies = [
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.2.0",
  "jiff 1.1.0",
  "postgres-protocol",
  "serde_core",
@@ -3328,7 +3334,7 @@ version = "0.4.0"
 dependencies = [
  "async-channel",
  "bytes",
- "fallible-iterator",
+ "fallible-iterator 0.3.0",
  "futures-concurrency",
  "getrandom 0.4.4",
  "jiff 1.1.0",
