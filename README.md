@@ -6,19 +6,19 @@ A PostgreSQL client library written in Rust with native WASI 0.3 async transport
 
 - ✅ Full PostgreSQL wire protocol v3 support
 - ✅ Parameterized queries (SQL injection prevention)
-- ✅ Prepared statements with automatic LRU caching
+- ✅ Prepared statements with per-connection LRU caching (`prepare_cached`)
 - ✅ Streaming results (O(1) memory for large queries)
 - ✅ Parameterized streaming (`query_params_stream`)
 - ✅ Transactions with RAII guards and savepoints
 - ✅ COPY protocol for bulk import/export (CSV + binary)
 - ✅ LISTEN/NOTIFY for pub/sub with timeout support
-- ✅ Post-quantum TLS via `rustls` (`aws-lc-rs` by default with `X25519MLKEM768` + TLS 1.2/1.3, or opt-in pure-Rust `tls-pure` with zero C toolchain)
-- ✅ SCRAM-SHA-256 and SCRAM-SHA-256-PLUS channel binding support when TLS channel-binding data is available
+- ✅ Post-quantum TLS via `rustls` (`aws-lc-rs` by default with `X25519MLKEM768` + TLS 1.2/1.3, or opt-in pure-Rust `tls-pure` with zero C toolchain), including custom CA and mTLS (`ca_cert`, `client_cert`, `client_key`, inline `PGSSLROOTCERT_PEM`/`PGSSLCERT_PEM`/`PGSSLKEY_PEM` env vars, and native `sslrootcert`/`sslcert`/`sslkey` URI parameters)
+- ✅ SCRAM-SHA-256 and SCRAM-SHA-256-PLUS with configurable `channel_binding` (`disable`/`prefer`/`require`) and `require_auth` hardening
 - ✅ MD5 authentication (legacy, opt-in)
 - ✅ Connection pooling behind `pool` feature flag
 - ✅ Automatic reconnection with session state rebuild
 - ✅ Retry policies for transient errors (serialization failures, deadlocks)
-- ✅ Query cancellation via `CancelToken` (with TLS support)
+- ✅ Query cancellation via `CancelToken` (with TLS, custom CA, and mTLS support)
 - ✅ Runtime parameter setting (`set_param`) with reconnect re-application
 - ✅ Structured logging via `tracing`
 - ✅ Compiles to `wasm32-wasip3`, `wasm32-wasip2`, and native targets
@@ -33,7 +33,7 @@ Add to your `Cargo.toml`:
 crate-type = ["cdylib"]
 
 [dependencies]
-wasi-pg-client = "0.3"
+wasi-pg-client = "0.4"
 wasip3 = "0.11"
 ```
 
@@ -125,7 +125,7 @@ Following the [Rust Foundation Post-Quantum Cryptography guidance](https://rustf
 
 - **`tls-aws-lc-rs` (default)**: Uses `rustls`'s `aws-lc-rs` crypto provider with `prefer-post-quantum`, prioritizing hybrid post-quantum key exchange (`X25519MLKEM768`) on TLS 1.3 while retaining TLS 1.2 fallback and full RSA/ECDSA/Ed25519 certificate support. Cross-compiling `aws-lc-rs` to `wasm32-wasip2` or `wasm32-wasip3` requires WASI SDK 34.
 - **`tls-pure` (opt-in)**: Uses `rustls-pure` (`0.15`) for a 100% pure-Rust, zero-C-toolchain build on WASI and native targets with `X25519MLKEM768` preferred first. **Tradeoffs**: TLS 1.3 only, ECDSA (P-256/P-384) and Ed25519 certificates only (no RSA), and currently unaudited.
-- **Custom provider (`tls` only)**: Enable `tls` without `tls-aws-lc-rs` or `tls-pure`, and supply any `rustls::crypto::CryptoProvider` via `TlsConfig::crypto_provider(...)` or `rustls::crypto::CryptoProvider::install_default()`.
+- **Custom provider (`tls` only)**: Enable `tls` without `tls-aws-lc-rs` or `tls-pure`, and supply any `rustls::crypto::CryptoProvider` via `Config::crypto_provider(...)`, `TlsConfig::crypto_provider(...)`, or `rustls::crypto::CryptoProvider::install_default()`.
 - `ring` is no longer used anywhere in the workspace.
 
 ## Usage Examples
@@ -227,7 +227,7 @@ guard.release().await;  // preferred over Drop for proper cleanup
 use wasi_pg_client::{PgError, ErrorClass};
 
 match conn.execute_params("INSERT INTO users (email) VALUES ($1)", &[&"user@example.com"]).await {
-    Ok(result) => println!("Inserted {} rows", result.rows_affected().unwrap_or(0)),
+    Ok(rows) => println!("Inserted {rows} rows"),
     Err(PgError::Server(e)) if e.is_unique_violation() => {
         println!("Email already exists");
     }
@@ -284,18 +284,22 @@ Current defaults are intentionally conservative:
 - `sslmode=require` is supported for PostgreSQL compatibility, but it intentionally skips certificate verification and should not be treated as a production-grade verification mode.
 - `sslmode=verify-ca` verifies the CA chain but intentionally skips hostname verification.
 - `accept_invalid_certs(true)` disables certificate verification entirely and is for development/testing only.
+- Custom private CAs and mutual TLS are supported via `Config::ca_cert` / `client_cert` / `client_key` (or `sslrootcert` / `sslcert` / `sslkey` URI parameters), so private PKI deployments can use `SslMode::VerifyFull` without weakening certificate checks.
+- Authentication hardening options `require_auth` and `channel_binding=require` prevent unauthenticated MITM bypasses and SCRAM-PLUS downgrade attacks; `md5-auth` is disabled by default at compile time.
+- Credentials (`password`, `client_key`, `CancelToken::secret_key`) are redacted in `Debug` output and zeroized on drop.
+- Incoming wire frames are bounded before allocation (default 8 MiB, configurable via `Config::max_message_size`).
 
 For production use, prefer:
 
-- `SslMode::VerifyFull`
-- normal hostname verification
-- default certificate validation
+- `SslMode::VerifyFull` (with `ca_cert` / `sslrootcert` for private CAs)
+- normal hostname verification and default certificate validation
+- `require_auth(RequireAuth::ScramSha256)` and `channel_binding(ChannelBinding::Require)`
 - `tls-aws-lc-rs` (audited cryptography with full RSA/ECDSA/Ed25519 and TLS 1.2/1.3 compatibility)
 - SCRAM-based authentication instead of MD5
 
 ## API Stability
 
-This is v0.3 — the public API may change between minor versions (SemVer pre-1.0).
+This is v0.4 — the public API may change between minor versions (SemVer pre-1.0).
 
 - `#[non_exhaustive]` on all public enums and structs ensures adding new variants/fields isn't breaking
 - Internal `pub(crate)` items can change freely
@@ -309,10 +313,11 @@ cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 
-# Library and doc tests
+# Library, doc, and in-process TLS tests
 cargo test -p wasi-pg-client --lib --all-features
 cargo test -p wasi-pg-client --lib --no-default-features --features tls-pure,scram,tracing
 cargo test -p wasi-pg-client --doc --all-features
+cargo test -p wasi-pg-client --test tls_in_process --features tokio-transport,tls,tls-aws-lc-rs,scram
 
 # Pure-Rust WASI builds (zero C toolchain)
 cargo build -p wasi-pg-client --no-default-features --features tls-pure,scram,tracing --target wasm32-wasip2
@@ -369,9 +374,9 @@ manual/pre-release hardening tool rather than a default CI step.
 - **Single-threaded execution model** – the currently supported component execution model is single-threaded even though key types such as `Connection` are `Send`
 - **No background tasks** – pool maintenance is lazy (on acquire)
 - **Connection pooling** – the library ships with a built-in pool (`pool` feature), but without a supported background-task spawning API, an external pool manager such as [PgBouncer](https://www.pgbouncer.org/) is preferred for production WASI deployments. The in-process pool remains useful for native builds, testing, and forward compatibility.
-- **No certificate-file loading** – the TLS configuration uses embedded roots from `webpki-roots`; this client does not load custom certificate files
+- **Certificate loading** – embedded `webpki-roots` are used by default; custom CAs and client certificates can be passed as in-memory PEM/DER bytes via `Config::ca_cert` / `client_cert` / `client_key` or via `PGSSLROOTCERT_PEM` / `PGSSLCERT_PEM` / `PGSSLKEY_PEM` environment variables without importing `wasi:filesystem` (file-path parameters `sslrootcert` / `sslcert` / `sslkey` are supported on native targets only)
 - **No process spawning** – cannot run `pg_dump` or external tools
-- **Notification timeout** – native tokio builds have a real timeout race; WASI currently keeps a best-effort fallback path
+- **Async timeouts** – both WASI (`wasip3::clocks::monotonic_clock::wait_for` + `futures-concurrency` race) and native `tokio-transport` support real async timeouts for TCP connect, notification waits, and pool acquire; only the blocking `test-native` fallback lacks async timers
 - **Runtime DNS / sockets behavior depends on the host runtime** – the WASI transport uses `wasi:sockets/ip-name-lookup`, so behavior follows the runtime's implementation rather than the host standard library
 
 ## License
